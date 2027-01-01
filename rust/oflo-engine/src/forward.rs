@@ -18858,7 +18858,7 @@ impl LayerComputeBackend for GgufCpuHybridBackend {
                 mla_mtx
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .rollback_seq(contract, seq_id, new_kv_len);
+                    .try_rollback_seq(contract, seq_id, new_kv_len)?;
             }
             let mut states = self
                 .typed_cpu_states
@@ -18867,7 +18867,7 @@ impl LayerComputeBackend for GgufCpuHybridBackend {
             if new_kv_len == 0 {
                 states.remove(&seq_id);
             } else if let Some(st) = states.get_mut(&seq_id) {
-                st.rollback(contract, new_kv_len);
+                st.try_rollback(contract, new_kv_len)?;
             }
             self.seq_kv_len
                 .lock()
@@ -20747,6 +20747,34 @@ impl OfloEngine {
         prompt_tokens: &[u32],
         max_new_tokens: usize,
         sampler_cfg: &SamplerConfig,
+        on_token: F,
+        should_cancel: C,
+    ) -> Result<(usize, bool, f64, f64), String>
+    where
+        F: FnMut(u32) -> bool,
+        C: FnMut() -> bool,
+    {
+        self.generate_tokens_streaming_sync_with_prefix_and_reasoning(
+            seq_id,
+            prefix_len,
+            prompt_tokens,
+            max_new_tokens,
+            sampler_cfg,
+            None,
+            on_token,
+            should_cancel,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_tokens_streaming_sync_with_prefix_and_reasoning<F, C>(
+        &self,
+        seq_id: u32,
+        prefix_len: usize,
+        prompt_tokens: &[u32],
+        max_new_tokens: usize,
+        sampler_cfg: &SamplerConfig,
+        reasoning_control: Option<&crate::reasoning::ReasoningDecodeControl>,
         mut on_token: F,
         mut should_cancel: C,
     ) -> Result<(usize, bool, f64, f64), String>
@@ -20760,8 +20788,19 @@ impl OfloEngine {
         if max_new_tokens == 0 {
             return Ok((0, true, 0.0, 0.0));
         }
-        let reuse_prefix = prefix_len.min(prompt_tokens.len().saturating_sub(1));
-        self.rollback_sequence(seq_id, reuse_prefix, None)?;
+        let mut reuse_prefix = prefix_len.min(prompt_tokens.len().saturating_sub(1));
+        if self.rollback_sequence(seq_id, reuse_prefix, None).is_err() {
+            // Deep odd-position rollback on ratio-2 DeepSeek-V4.1 compressed KV exceeds
+            // PendingRollbackRing depth: snap to the nearest even prefix boundary to preserve
+            // prefix cache safely, falling back to full clean re-prefill (0) if still rejected.
+            let even_prefix = reuse_prefix & !1;
+            if even_prefix > 0 && self.rollback_sequence(seq_id, even_prefix, None).is_ok() {
+                reuse_prefix = even_prefix;
+            } else {
+                reuse_prefix = 0;
+                self.rollback_sequence(seq_id, 0, None)?;
+            }
+        }
         let vocab = self.plan.hyper.vocab_size;
         let mut scratch = SamplerScratch::with_vocab(vocab);
         let mut state = ActiveSamplerState::new(
@@ -20830,6 +20869,27 @@ impl OfloEngine {
             .record_prefill(suffix.len() as u64, prefill_us, reuse_prefix as u64);
         let prefill_ms = prefill_us as f64 / 1000.0;
 
+        let mut reasoning_rt = reasoning_control.and_then(|rc| {
+            if rc.mode == crate::reasoning::ReasoningMode::Disabled
+                || rc.close_think_tokens.is_empty()
+            {
+                return None;
+            }
+            let close_id = rc.close_think_tokens.first().copied();
+            let guard = crate::reasoning::ReasoningBudgetAndLoopGuard::new(
+                rc.effort,
+                max_new_tokens,
+                close_id,
+            )
+            .with_brevity_cue(rc.brevity_cue);
+            Some((
+                crate::reasoning::ReasoningStreamParser::new(rc.mode),
+                guard,
+                rc.close_think_tokens.clone(),
+                StreamingUtf8Detokenizer::new(),
+            ))
+        });
+
         let pure_greedy = sampler_cfg.is_greedy() && !sampler_cfg.has_penalties();
         let first = if pure_greedy {
             greedy_argmax(&step_logits)
@@ -20845,6 +20905,23 @@ impl OfloEngine {
             return Ok((emitted, true, prefill_ms, 0.0));
         }
 
+        let mut pending_close_inject = false;
+        if let Some((ref mut r_parser, ref mut r_guard, _, ref mut r_detok)) = reasoning_rt {
+            let piece = if let Some(ref tok) = self.gguf_tokenizer {
+                r_detok.push_token(tok, first as i32)
+            } else {
+                self.detokenize_ids(&[first])
+            };
+            if !piece.is_empty() {
+                let _ = r_parser.push(&piece);
+            }
+            if r_guard.observe_token(first, r_parser.is_in_thinking())
+                == crate::reasoning::GuardAction::InjectCloseThink
+            {
+                pending_close_inject = true;
+            }
+        }
+
         let t_dec = Instant::now();
         let mut cur = first;
         let mut kv_pos = prompt_tokens.len();
@@ -20853,6 +20930,89 @@ impl OfloEngine {
             if should_cancel() {
                 hit_stop = true;
                 break;
+            }
+
+            // TRUE IN-ENGINE KV-CACHE `</think>` INJECTION: when ReasoningBudgetAndLoopGuard
+            // triggers on a thinking loop or soft budget, feed `[cur, close_think_tokens...]`
+            // directly into the model's KV cache so the model genuinely exits thinking mode and
+            // generates a clean final answer from post-`</think>` logits.
+            if pending_close_inject {
+                pending_close_inject = false;
+                if let Some((ref mut r_parser, _, ref close_toks, _)) = reasoning_rt {
+                    let mut feed = Vec::with_capacity(1 + close_toks.len());
+                    feed.push(cur);
+                    feed.extend_from_slice(close_toks);
+                    let mut stopped_early = false;
+                    for &ctok in close_toks {
+                        if emitted >= max_new_tokens {
+                            stopped_early = true;
+                            break;
+                        }
+                        state.push_token(ctok);
+                        emitted += 1;
+                        if !on_token(ctok) || state.check_stop_after_push(sampler_cfg, ctok) {
+                            stopped_early = true;
+                            break;
+                        }
+                    }
+                    let _ = r_parser.push("</think>\n");
+                    if stopped_early || emitted >= max_new_tokens {
+                        hit_stop = stopped_early;
+                        break;
+                    }
+                    let t_inj = Instant::now();
+                    if has_remote {
+                        let all_logits = Self::run_async_from_sync(
+                            self.forward_tokens_distributed(seq_id, kv_pos, &feed),
+                        )?;
+                        let last_start = (feed.len().saturating_sub(1)) * vocab;
+                        step_logits.clear();
+                        if all_logits.len() >= last_start + vocab {
+                            step_logits
+                                .extend_from_slice(&all_logits[last_start..last_start + vocab]);
+                        } else {
+                            step_logits = all_logits;
+                        }
+                    } else {
+                        self.forward_tokens_into_local_opt(
+                            seq_id,
+                            kv_pos,
+                            &feed,
+                            true,
+                            false,
+                            false,
+                            &mut step_logits,
+                        )?;
+                    }
+                    kv_pos += feed.len();
+                    let inj_us = t_inj.elapsed().as_micros() as u64;
+                    self.telemetry.record_decode(feed.len() as u64, inj_us.max(1));
+                    let post_think_tok = if pure_greedy {
+                        greedy_argmax(&step_logits)
+                    } else {
+                        sample_token_with_scratch(
+                            &step_logits,
+                            &state,
+                            sampler_cfg,
+                            &mut rng,
+                            &mut scratch,
+                        )
+                    };
+                    if self.is_eog_token(post_think_tok) {
+                        hit_stop = true;
+                        break;
+                    }
+                    cur = post_think_tok;
+                    state.push_token(post_think_tok);
+                    emitted += 1;
+                    if !on_token(post_think_tok)
+                        || state.check_stop_after_push(sampler_cfg, post_think_tok)
+                    {
+                        hit_stop = true;
+                        break;
+                    }
+                    continue;
+                }
             }
             let t_step = Instant::now();
             let is_final_step = emitted + 1 >= max_new_tokens;
@@ -20932,6 +21092,21 @@ impl OfloEngine {
             if !on_token(next) || state.check_stop_after_push(sampler_cfg, next) {
                 hit_stop = true;
                 break;
+            }
+            if let Some((ref mut r_parser, ref mut r_guard, _, ref mut r_detok)) = reasoning_rt {
+                let piece = if let Some(ref tok) = self.gguf_tokenizer {
+                    r_detok.push_token(tok, next as i32)
+                } else {
+                    self.detokenize_ids(&[next])
+                };
+                if !piece.is_empty() {
+                    let _ = r_parser.push(&piece);
+                }
+                if r_guard.observe_token(next, r_parser.is_in_thinking())
+                    == crate::reasoning::GuardAction::InjectCloseThink
+                {
+                    pending_close_inject = true;
+                }
             }
         }
         let dec_us = t_dec.elapsed().as_micros() as u64;
@@ -21702,6 +21877,10 @@ impl HttpEngineBackend for OfloEngine {
         self.eog_tokens.clone()
     }
 
+    fn supports_in_engine_reasoning_guard(&self) -> bool {
+        true
+    }
+
     fn start_generation(&self, req: GenerationRequest) -> mpsc::Receiver<GenerationEvent> {
         let (tx, rx) = mpsc::channel(64);
         let prompt_tokens = self.tokenize_text(&req.prompt, !req.already_has_bos);
@@ -21710,12 +21889,13 @@ impl HttpEngineBackend for OfloEngine {
         let mut generated_ids: Vec<u32> = Vec::new();
         let mut detok = StreamingUtf8Detokenizer::new();
         let (slot_seq_id, cached_prefix) = self.slot_pool.acquire(&prompt_tokens);
-        let res = self.generate_tokens_streaming_sync_with_prefix(
+        let res = self.generate_tokens_streaming_sync_with_prefix_and_reasoning(
             slot_seq_id,
             cached_prefix,
             &prompt_tokens,
             req.max_tokens,
             &req.sampler,
+            req.reasoning_control.as_ref(),
             |id| {
                 generated_ids.push(id);
                 let s = if let Some(ref tok) = self.gguf_tokenizer {
@@ -21784,12 +21964,13 @@ impl HttpEngineBackend for OfloEngine {
             let mut detok = StreamingUtf8Detokenizer::new();
             let mut last_token_id = 0u32;
             let mut generated_ids: Vec<u32> = Vec::new();
-            let res = self.generate_tokens_streaming_sync_with_prefix(
+            let res = self.generate_tokens_streaming_sync_with_prefix_and_reasoning(
                 slot_seq_id,
                 cached_prefix,
                 &prompt_tokens,
                 req.max_tokens,
                 &req.sampler,
+                req.reasoning_control.as_ref(),
                 |token_id| {
                     last_token_id = token_id;
                     generated_ids.push(token_id);
@@ -22809,5 +22990,271 @@ mod tests {
         assert_eq!(div_k2_vs_m1, 0, "MTP k=2 diverged from m=1");
         assert_eq!(div_k2_vs_base, 0, "MTP k=2 diverged from baseline_b13642.json");
         assert_eq!(spill, 0, "expected 0.0 MiB WDDM non-local spill");
+    }
+
+    #[test]
+    fn in_engine_reasoning_loop_guard_injects_close_think_into_kv_cache() {
+        const CLOSE_THINK_ID: u32 = 77;
+        const EOS_ID: u32 = 2;
+        const ANS_1: u32 = 90;
+        const ANS_2: u32 = 91;
+
+        struct ThinkLoopBackend {
+            // Recorded `(start_pos, tokens)` fed into KV across prefill/decode/injection.
+            fed_batches: Mutex<Vec<(usize, Vec<u32>)>>,
+            saw_close_in_kv: std::sync::atomic::AtomicBool,
+            think_step: AtomicU64,
+            answer_step: AtomicU64,
+            last_tokens: Mutex<Vec<u32>>,
+        }
+
+        impl LayerComputeBackend for ThinkLoopBackend {
+            fn backend_label(&self) -> String {
+                "think-loop-mock".into()
+            }
+
+            fn embed_tokens(&self, tokens: &[u32], stream_width: usize) -> Result<Vec<f32>, String> {
+                *self.last_tokens.lock().unwrap() = tokens.to_vec();
+                Ok(vec![0.0; tokens.len() * stream_width])
+            }
+
+            fn forward_layer(
+                &self,
+                _seq_id: u32,
+                layer_spec: &CompiledLayerSpec,
+                start_pos: usize,
+                _batch_tokens: usize,
+                _hidden: &mut [f32],
+                _ple_rows: Option<&[Vec<u64>]>,
+                _vram_cache_fraction: f32,
+                _telemetry: &EngineTelemetry,
+            ) -> Result<(), String> {
+                if layer_spec.layer_idx == 0 {
+                    let toks = self.last_tokens.lock().unwrap().clone();
+                    if toks.contains(&CLOSE_THINK_ID) {
+                        self.saw_close_in_kv.store(true, Ordering::SeqCst);
+                    }
+                    self.fed_batches.lock().unwrap().push((start_pos, toks));
+                }
+                Ok(())
+            }
+
+            fn lm_head_logits(
+                &self,
+                _hidden: &[f32],
+                batch_tokens: usize,
+                _stream_width: usize,
+                vocab_size: usize,
+            ) -> Result<Vec<f32>, String> {
+                let mut logits = vec![-10.0_f32; batch_tokens * vocab_size];
+                let next_tok = if self.saw_close_in_kv.load(Ordering::SeqCst) {
+                    match self.answer_step.fetch_add(1, Ordering::SeqCst) {
+                        0 => ANS_1,
+                        1 => ANS_2,
+                        _ => EOS_ID,
+                    }
+                } else {
+                    // Emit a drifting 6-token loop separated by short filler tokens.
+                    let script: &[u32] = &[
+                        10, 11, 12, 13, 14, 15, // repeat 1
+                        40, 41, 42, // filler
+                        10, 11, 12, 13, 14, 15, // repeat 2
+                        50, 51, 52, // filler
+                        10, 11, 12, 13, 14, 15, // repeat 3 -> must trigger KV injection!
+                        60, 61, 62,
+                    ];
+                    let idx = self.think_step.fetch_add(1, Ordering::SeqCst) as usize;
+                    script[idx % script.len()]
+                };
+                let last_row = (batch_tokens - 1) * vocab_size;
+                logits[last_row + (next_tok as usize)] = 20.0;
+                Ok(logits)
+            }
+
+            fn checkpoint_seq(&self, _seq_id: u32) -> Result<u16, String> {
+                Ok(0)
+            }
+
+            fn rollback_seq(
+                &self,
+                _seq_id: u32,
+                _new_kv_len: usize,
+                _checkpoint_slot: Option<u16>,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let hp = tiny_qwen4_hyper();
+        let vocab_size = hp.vocab_size;
+        let budget = HardwareBudgetSpec::default();
+        let plan = compile_execution_plan(hp, &budget, &[]);
+        let mock = Arc::new(ThinkLoopBackend {
+            fed_batches: Mutex::new(Vec::new()),
+            saw_close_in_kv: std::sync::atomic::AtomicBool::new(false),
+            think_step: AtomicU64::new(0),
+            answer_step: AtomicU64::new(0),
+            last_tokens: Mutex::new(Vec::new()),
+        });
+        let mut vocab = vec!["tok".to_string(); vocab_size];
+        vocab[CLOSE_THINK_ID as usize] = "</think>\n".to_string();
+        vocab[ANS_1 as usize] = "37*43=".to_string();
+        vocab[ANS_2 as usize] = "1591".to_string();
+        let engine = OfloEngine::with_backend(
+            plan,
+            Arc::clone(&mock) as Arc<dyn LayerComputeBackend>,
+            vocab,
+            1,
+            EOS_ID,
+            Arc::new(StartupProgress::new()),
+        );
+
+        let rc = crate::reasoning::ReasoningDecodeControl {
+            effort: crate::reasoning::ReasoningEffort::Auto,
+            brevity_cue: false,
+            mode: crate::reasoning::ReasoningMode::ImplicitOpenThink,
+            close_think_tokens: vec![CLOSE_THINK_ID],
+        };
+        let prompt = [1u32, 3, 4, 5];
+        let mut emitted = Vec::new();
+        let (_n, hit_stop, _, _) = engine
+            .generate_tokens_streaming_sync_with_prefix_and_reasoning(
+                1,
+                0,
+                &prompt,
+                64,
+                &SamplerConfig::greedy(),
+                Some(&rc),
+                |tok| {
+                    emitted.push(tok);
+                    true
+                },
+                || false,
+            )
+            .expect("generate with reasoning control");
+
+        assert!(hit_stop, "expected clean EOS after final answer");
+        assert!(
+            mock.saw_close_in_kv.load(Ordering::SeqCst),
+            "CLOSE_THINK_ID must be genuinely fed into the model KV cache"
+        );
+        let close_pos = emitted
+            .iter()
+            .position(|&t| t == CLOSE_THINK_ID)
+            .expect("CLOSE_THINK_ID must be emitted in stream");
+        assert_eq!(
+            &emitted[close_pos..],
+            &[CLOSE_THINK_ID, ANS_1, ANS_2],
+            "model must immediately generate post-</think> final answer from updated KV cache"
+        );
+        // Verify KV batch containing CLOSE_THINK_ID was fed at exact sequential kv_pos.
+        let batches = mock.fed_batches.lock().unwrap();
+        let inj_batch = batches
+            .iter()
+            .find(|(_, toks)| toks.contains(&CLOSE_THINK_ID))
+            .expect("expected KV batch containing CLOSE_THINK_ID");
+        assert_eq!(inj_batch.1.len(), 2, "expected [cur, CLOSE_THINK_ID] batch");
+        assert_eq!(inj_batch.1[1], CLOSE_THINK_ID);
+        assert_eq!(inj_batch.0, prompt.len() + close_pos - 1);
+    }
+
+    #[test]
+    fn deep_odd_prefix_rollback_snaps_to_even_boundary_instead_of_corrupting_kv() {
+        struct EvenOnlyRollbackBackend {
+            rollbacks: Mutex<Vec<usize>>,
+            prefill_starts: Mutex<Vec<(usize, usize)>>,
+        }
+
+        impl LayerComputeBackend for EvenOnlyRollbackBackend {
+            fn backend_label(&self) -> String {
+                "even-only-rollback".into()
+            }
+
+            fn embed_tokens(&self, tokens: &[u32], stream_width: usize) -> Result<Vec<f32>, String> {
+                Ok(vec![0.0; tokens.len() * stream_width])
+            }
+
+            fn forward_layer(
+                &self,
+                _seq_id: u32,
+                layer_spec: &CompiledLayerSpec,
+                start_pos: usize,
+                batch_tokens: usize,
+                _hidden: &mut [f32],
+                _ple_rows: Option<&[Vec<u64>]>,
+                _vram_cache_fraction: f32,
+                _telemetry: &EngineTelemetry,
+            ) -> Result<(), String> {
+                if layer_spec.layer_idx == 0 {
+                    self.prefill_starts
+                        .lock()
+                        .unwrap()
+                        .push((start_pos, batch_tokens));
+                }
+                Ok(())
+            }
+
+            fn lm_head_logits(
+                &self,
+                _hidden: &[f32],
+                batch_tokens: usize,
+                _stream_width: usize,
+                vocab_size: usize,
+            ) -> Result<Vec<f32>, String> {
+                let mut logits = vec![-10.0_f32; batch_tokens * vocab_size];
+                logits[(batch_tokens - 1) * vocab_size + 2] = 20.0; // EOS
+                Ok(logits)
+            }
+
+            fn checkpoint_seq(&self, _seq_id: u32) -> Result<u16, String> {
+                Ok(0)
+            }
+
+            fn rollback_seq(
+                &self,
+                _seq_id: u32,
+                new_kv_len: usize,
+                _checkpoint_slot: Option<u16>,
+            ) -> Result<(), String> {
+                self.rollbacks.lock().unwrap().push(new_kv_len);
+                if new_kv_len % 2 == 1 {
+                    return Err("odd deep rollback rejected".into());
+                }
+                Ok(())
+            }
+        }
+
+        let hp = tiny_qwen4_hyper();
+        let plan = compile_execution_plan(hp, &HardwareBudgetSpec::default(), &[]);
+        let mock = Arc::new(EvenOnlyRollbackBackend {
+            rollbacks: Mutex::new(Vec::new()),
+            prefill_starts: Mutex::new(Vec::new()),
+        });
+        let engine = OfloEngine::with_backend(
+            plan,
+            Arc::clone(&mock) as Arc<dyn LayerComputeBackend>,
+            Vec::new(),
+            1,
+            2,
+            Arc::new(StartupProgress::new()),
+        );
+
+        let prompt = [1u32, 10, 11, 12, 13, 14, 15];
+        // Request odd prefix reuse = 5; backend rejects 5, engine must snap to even 4 and prefill [4..7].
+        let _ = engine
+            .generate_tokens_streaming_sync_with_prefix_and_reasoning(
+                1,
+                5,
+                &prompt,
+                4,
+                &SamplerConfig::greedy(),
+                None,
+                |_| true,
+                || false,
+            )
+            .expect("must recover from rejected odd rollback");
+
+        assert_eq!(*mock.rollbacks.lock().unwrap(), vec![5, 4]);
+        assert_eq!(*mock.prefill_starts.lock().unwrap(), vec![(4, 3)]);
     }
 }

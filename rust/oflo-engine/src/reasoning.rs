@@ -394,6 +394,18 @@ fn longest_proper_prefix_suffix(text: &str, tag: &str) -> usize {
     0
 }
 
+/// Control contract passed from the HTTP layer into `OfloEngine`'s token decode loop so
+/// `ReasoningBudgetAndLoopGuard` can genuinely inject `</think>` tokens into the model's KV cache
+/// (forcing the model out of thinking mode and into its final answer) rather than only flipping
+/// the HTTP egress parser.
+#[derive(Debug, Clone)]
+pub struct ReasoningDecodeControl {
+    pub effort: ReasoningEffort,
+    pub brevity_cue: bool,
+    pub mode: ReasoningMode,
+    pub close_think_tokens: Vec<u32>,
+}
+
 /// Action returned by [`ReasoningBudgetAndLoopGuard::observe_token`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuardAction {
@@ -560,7 +572,9 @@ impl ReasoningBudgetAndLoopGuard {
         let (min_n, max_drifting_n, max_contiguous_n, required) = match self.effort {
             ReasoningEffort::High => (16usize, 32usize, len / 4, 4usize),
             ReasoningEffort::Auto | ReasoningEffort::Low | ReasoningEffort::Medium => {
-                (8usize, 24usize, 24usize, 3usize)
+                // min_n = 5 catches short looping clauses like `"What is 37 * 42?"` (6 BPE tokens)
+                // repeated 3x even when interleaved with short filler phrases ("Wait user wrote:").
+                (5usize, 24usize, 24usize, 3usize)
             }
             ReasoningEffort::Off => return true,
         };
@@ -580,7 +594,7 @@ impl ReasoningBudgetAndLoopGuard {
         // 2. Rolling near-contiguous (drifting) non-overlapping n-gram check.
         let drift_hi = max_drifting_n.min(len / required);
         for n in min_n..=drift_hi {
-            let max_span = (required * n + (required - 1) * (n + 8)).min(len);
+            let max_span = (required * n + (required - 1) * (n + 16)).min(len);
             if has_rolling_repeat(&win[len - max_span..], n, required) {
                 return true;
             }
@@ -605,6 +619,10 @@ fn compute_soft_budget(
         ReasoningEffort::Low => {
             let raw = if max_tokens == 0 {
                 LOW_EFFORT_SOFT_CAP
+            } else if max_tokens <= 256 {
+                // On tight token budgets (e.g. 128-token quick prompts with brevity cues),
+                // cap thinking at ~1/3 of max_tokens so >=2/3 remains for a complete final answer.
+                (max_tokens / 3).clamp(24, LOW_EFFORT_SOFT_CAP)
             } else {
                 (max_tokens / 4).clamp(64, LOW_EFFORT_SOFT_CAP)
             };
@@ -935,18 +953,31 @@ mod tests {
 
     #[test]
     fn guard_detects_3x_repeat_8_to_24_in_auto_and_4x_ge_16_in_high() {
-        // 8-token pattern repeated 3x in Auto triggers on final token of 3rd repeat.
+        // 5-token pattern repeated 3x in Auto triggers on final token of 3rd repeat.
+        let mut auto_5 = ReasoningBudgetAndLoopGuard::new(ReasoningEffort::Auto, 4096, None);
+        let pat5: Vec<u32> = (100..105).collect();
+        let mut triggered_5 = false;
+        for rep in 0..3 {
+            for (i, &tok) in pat5.iter().enumerate() {
+                let act = auto_5.observe_token(tok, true);
+                if rep == 2 && i == pat5.len() - 1 {
+                    assert_eq!(act, GuardAction::InjectCloseThink);
+                    triggered_5 = true;
+                } else {
+                    assert_eq!(act, GuardAction::Continue);
+                }
+            }
+        }
+        assert!(triggered_5);
+
+        // 8-token pattern repeated 3x in Auto triggers cleanly once the 5-token prefix repeats 3x.
         let mut auto_8 = ReasoningBudgetAndLoopGuard::new(ReasoningEffort::Auto, 4096, None);
         let pat8: Vec<u32> = (100..108).collect();
         let mut triggered = false;
-        for rep in 0..3 {
-            for (i, &tok) in pat8.iter().enumerate() {
-                let act = auto_8.observe_token(tok, true);
-                if rep == 2 && i == pat8.len() - 1 {
-                    assert_eq!(act, GuardAction::InjectCloseThink);
+        for _ in 0..3 {
+            for &tok in &pat8 {
+                if auto_8.observe_token(tok, true) == GuardAction::InjectCloseThink {
                     triggered = true;
-                } else {
-                    assert_eq!(act, GuardAction::Continue);
                 }
             }
         }
@@ -964,6 +995,30 @@ mod tests {
             }
         }
         assert!(triggered_24);
+
+        // 6-token drifting phrase (e.g. `"What is 37 * 42?"`) separated by 8-token filler
+        // phrases repeated 3x must trigger InjectCloseThink immediately on the 3rd repeat.
+        let mut auto_drift6 = ReasoningBudgetAndLoopGuard::new(ReasoningEffort::Auto, 4096, None);
+        let phrase6: [u32; 6] = [501, 502, 503, 504, 505, 506];
+        let filler1: [u32; 7] = [701, 702, 703, 704, 705, 706, 707];
+        let filler2: [u32; 8] = [801, 802, 803, 804, 805, 806, 807, 808];
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&phrase6);
+        stream.extend_from_slice(&filler1);
+        stream.extend_from_slice(&phrase6);
+        stream.extend_from_slice(&filler2);
+        stream.extend_from_slice(&phrase6);
+        let mut triggered_drift6 = false;
+        for &tok in &stream {
+            if auto_drift6.observe_token(tok, true) == GuardAction::InjectCloseThink {
+                triggered_drift6 = true;
+            }
+        }
+        assert!(triggered_drift6, "expected 6-token drifting 3x repeat to trigger InjectCloseThink");
+
+        // Compact 128-token budget with brevity cue caps thinking at ~42 tokens so final answer fits.
+        let g_short_low = ReasoningBudgetAndLoopGuard::new(ReasoningEffort::Low, 128, None);
+        assert_eq!(g_short_low.soft_think_budget(), Some(42));
 
         // Drifting 10-token loop with short unique filler between repeats triggers in Auto.
         let mut auto_drift = ReasoningBudgetAndLoopGuard::new(ReasoningEffort::Auto, 4096, None);

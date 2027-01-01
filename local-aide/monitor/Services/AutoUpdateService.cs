@@ -262,7 +262,7 @@ public sealed class AutoUpdateService : IDisposable
                 return $"{ver.Major}.{ver.Minor}.{Math.Max(0, ver.Build)}";
         }
         catch { }
-        return "8.9.0";
+        return "8.9.1";
     }
 
     public static string ComputeFileSha256Safe(string? path)

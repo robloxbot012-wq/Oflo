@@ -599,7 +599,7 @@ public partial class UnifiedPromptControl : UserControl
     private void PresetCode_Click(object sender, RoutedEventArgs e)
         => _ = SendPromptAsync("Write a concise Python FizzBuzz function for 1..20.", 256, clearComposer: false);
     private void PresetMath_Click(object sender, RoutedEventArgs e)
-        => _ = SendPromptAsync("What is 37 * 43? Show one short line of work.", 128, clearComposer: false);
+        => _ = SendPromptAsync("What is 37 * 43? Show one short line of work.", 256, clearComposer: false);
 
     private void PromptBox_KeyDown(object sender, KeyEventArgs e)
     {

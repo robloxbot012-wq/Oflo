@@ -1166,9 +1166,21 @@ impl MlaGpuRuntime {
     }
 
     pub fn rollback_seq(&mut self, contract: &ValidatedModelContract, seq_id: u32, new_kv_len: usize) {
+        let _ = self.try_rollback_seq(contract, seq_id, new_kv_len);
+    }
+
+    /// Rolls back sequence KV/compressed-KV state, returning `Err` if a DeepSeek-V4.1 odd-position
+    /// truncation exceeded `PendingRollbackRing` capacity and required a full cache reset.
+    pub fn try_rollback_seq(
+        &mut self,
+        contract: &ValidatedModelContract,
+        seq_id: u32,
+        new_kv_len: usize,
+    ) -> Result<(), String> {
         if let Some(st) = self.cpu_states.get_mut(&seq_id) {
-            st.rollback(contract, new_kv_len);
+            st.try_rollback(contract, new_kv_len)?;
         }
+        Ok(())
     }
 
     /// Executes a contiguous slice of validated MLA / DeepSeek-V4.1 layers `layer_range`

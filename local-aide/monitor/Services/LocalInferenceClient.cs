@@ -567,7 +567,15 @@ public static class LocalInferenceClient
             backendNode: backendNode,
             triggeredSelfHeal: triggeredSelfHeal);
 
-        string display = !string.IsNullOrEmpty(answer) ? answer : thinking;
+        string display;
+        if (!string.IsNullOrEmpty(thinking) && !string.IsNullOrEmpty(answer))
+            display = $"[Thinking]\n{thinking}\n\n[Answer]\n{answer}";
+        else if (!string.IsNullOrEmpty(answer))
+            display = answer;
+        else if (!string.IsNullOrEmpty(thinking))
+            display = $"[Thinking]\n{thinking}";
+        else
+            display = "";
         if (!string.IsNullOrEmpty(display))
             onToken?.Invoke(display, metrics);
 
@@ -595,6 +603,8 @@ public static class LocalInferenceClient
 
         var answerBuf = new StringBuilder();
         var thinkingBuf = new StringBuilder();
+        bool sawThinking = false;
+        bool closedThinking = false;
 
         await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
         using var reader = new StreamReader(stream, Encoding.UTF8);
@@ -667,7 +677,49 @@ public static class LocalInferenceClient
                 if (!string.IsNullOrEmpty(thinkPiece)) thinkingBuf.Append(thinkPiece);
                 if (!string.IsNullOrEmpty(ansPiece)) answerBuf.Append(ansPiece);
 
-                string displayPiece = !string.IsNullOrEmpty(ansPiece) ? ansPiece : thinkPiece;
+                string displayPiece = "";
+                if (!string.IsNullOrEmpty(thinkPiece) && !string.IsNullOrEmpty(ansPiece))
+                {
+                    if (!sawThinking)
+                    {
+                        sawThinking = true;
+                        closedThinking = true;
+                        displayPiece = $"[Thinking]\n{thinkPiece}\n\n[Answer]\n{ansPiece}";
+                    }
+                    else if (!closedThinking)
+                    {
+                        closedThinking = true;
+                        displayPiece = $"{thinkPiece}\n\n[Answer]\n{ansPiece}";
+                    }
+                    else
+                    {
+                        displayPiece = ansPiece;
+                    }
+                }
+                else if (!string.IsNullOrEmpty(thinkPiece))
+                {
+                    if (!sawThinking)
+                    {
+                        sawThinking = true;
+                        displayPiece = $"[Thinking]\n{thinkPiece}";
+                    }
+                    else
+                    {
+                        displayPiece = thinkPiece;
+                    }
+                }
+                else if (!string.IsNullOrEmpty(ansPiece))
+                {
+                    if (sawThinking && !closedThinking)
+                    {
+                        closedThinking = true;
+                        displayPiece = $"\n\n[Answer]\n{ansPiece}";
+                    }
+                    else
+                    {
+                        displayPiece = ansPiece;
+                    }
+                }
                 if (!string.IsNullOrEmpty(displayPiece))
                 {
                     double nowMs = sw.Elapsed.TotalMilliseconds;

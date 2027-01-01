@@ -16,8 +16,8 @@
 //!   drop-in compatibility (including Ollama `tool_calls` parity).
 
 use crate::reasoning::{
-    GuardAction, ReasoningBudgetAndLoopGuard, ReasoningEffort, ReasoningMode,
-    ReasoningStreamParser,
+    GuardAction, ReasoningBudgetAndLoopGuard, ReasoningDecodeControl, ReasoningEffort,
+    ReasoningMode, ReasoningStreamParser,
 };
 use crate::sampler::SamplerConfig;
 use crate::spec_mtp::{SpecDecodeMetrics, MAX_MTP_K};
@@ -594,6 +594,7 @@ pub struct GenerationRequest {
     pub max_tokens: usize,
     pub sampler: SamplerConfig,
     pub stream: bool,
+    pub reasoning_control: Option<ReasoningDecodeControl>,
 }
 
 /// Single streamed generation event produced by [`HttpEngineBackend`].
@@ -634,6 +635,12 @@ pub trait HttpEngineBackend: Send + Sync + 'static {
     }
     fn eog_tokens(&self) -> Vec<u32> {
         Vec::new()
+    }
+    /// Returns `true` when the backend natively enforces [`ReasoningDecodeControl`] inside its
+    /// token decode loop (feeding `</think>` tokens into the KV cache), so HTTP egress should
+    /// not inject a duplicate out-of-band `</think>` marker.
+    fn supports_in_engine_reasoning_guard(&self) -> bool {
+        false
     }
     fn start_generation(&self, req: GenerationRequest) -> mpsc::Receiver<GenerationEvent>;
     fn start_generation_arc(
@@ -2292,7 +2299,7 @@ struct OpenAiChatSseStream {
     template: OpenAiChatSseTemplate,
     stop_filter: StopStringStreamFilter,
     reasoning_parser: ReasoningStreamParser,
-    reasoning_guard: ReasoningBudgetAndLoopGuard,
+    reasoning_guard: Option<ReasoningBudgetAndLoopGuard>,
     parser: ToolCallStreamParser,
     slab: BytesMut,
     telemetry: Arc<EngineTelemetry>,
@@ -2313,7 +2320,7 @@ impl OpenAiChatSseStream {
         enable_tools: bool,
         stop_strings: Vec<String>,
         reasoning_mode: ReasoningMode,
-        reasoning_guard: ReasoningBudgetAndLoopGuard,
+        reasoning_guard: Option<ReasoningBudgetAndLoopGuard>,
         telemetry: Arc<EngineTelemetry>,
     ) -> Self {
         let guard = ActiveRequestGuard::enter(Arc::clone(&telemetry));
@@ -2421,19 +2428,20 @@ impl OpenAiChatSseStream {
                     Self::emit_reasoning_delta(template, slab, role_sent, telemetry, parser, delta);
                 });
                 if !self.stop_filter.is_stopped() {
-                    let action = self
-                        .reasoning_guard
-                        .observe_token(token_id, self.reasoning_parser.is_in_thinking());
-                    if action == GuardAction::InjectCloseThink {
-                        let close_delta = self.reasoning_parser.push("</think>\n");
-                        Self::emit_reasoning_delta(
-                            &self.template,
-                            &mut self.slab,
-                            &mut self.role_sent,
-                            &self.telemetry,
-                            &mut self.parser,
-                            close_delta,
-                        );
+                    if let Some(ref mut guard) = self.reasoning_guard {
+                        let action =
+                            guard.observe_token(token_id, self.reasoning_parser.is_in_thinking());
+                        if action == GuardAction::InjectCloseThink {
+                            let close_delta = self.reasoning_parser.push("</think>\n");
+                            Self::emit_reasoning_delta(
+                                &self.template,
+                                &mut self.slab,
+                                &mut self.role_sent,
+                                &self.telemetry,
+                                &mut self.parser,
+                                close_delta,
+                            );
+                        }
                     }
                 }
             }
@@ -2930,7 +2938,8 @@ async fn handle_chat_completions(
     let telemetry = state.backend.telemetry();
     let backend_for_worker = Arc::clone(&state.backend);
     let stream_flag = req.stream;
-    let (mut rx, reasoning_mode, tokenize_ms) = match state
+    let brevity_cue = ReasoningEffort::has_brevity_cue(&last_user_prompt);
+    let (mut rx, reasoning_mode, engine_enforces_guard, tokenize_ms) = match state
         .infer_worker
         .dispatch(move || {
             let tok_t0 = Instant::now();
@@ -2941,6 +2950,34 @@ async fn handle_chat_completions(
                 effective_effort,
                 effective_enable_thinking,
             );
+            let close_think_tokens = if mode != ReasoningMode::Disabled {
+                backend_for_worker
+                    .tokenize("</think>\n", false)
+                    .ok()
+                    .filter(|v| !v.is_empty())
+                    .or_else(|| {
+                        backend_for_worker
+                            .tokenize("</think>", false)
+                            .ok()
+                            .filter(|v| !v.is_empty())
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let engine_enforces = backend_for_worker.supports_in_engine_reasoning_guard()
+                && mode != ReasoningMode::Disabled
+                && !close_think_tokens.is_empty();
+            let reasoning_control = if mode != ReasoningMode::Disabled {
+                Some(ReasoningDecodeControl {
+                    effort: effective_effort,
+                    brevity_cue,
+                    mode,
+                    close_think_tokens,
+                })
+            } else {
+                None
+            };
             let tok_ms = tok_t0.elapsed().as_secs_f64() * 1000.0;
             let rx = backend_for_worker.start_generation_arc(GenerationRequest {
                 prompt: formatted.text,
@@ -2948,8 +2985,9 @@ async fn handle_chat_completions(
                 max_tokens,
                 sampler,
                 stream: stream_flag,
+                reasoning_control,
             });
-            (rx, mode, tok_ms)
+            (rx, mode, engine_enforces, tok_ms)
         })
         .await
     {
@@ -2966,8 +3004,16 @@ async fn handle_chat_completions(
         }
     };
     let prefill_t0 = Instant::now();
-    let reasoning_guard = ReasoningBudgetAndLoopGuard::new(effective_effort, max_tokens, None)
-        .with_brevity_cue(ReasoningEffort::has_brevity_cue(&last_user_prompt));
+    // Only run the HTTP egress fallback guard when the engine backend does NOT perform native
+    // KV-cache `</think>` injection (e.g., mock test backends or tokenizers without `</think>`).
+    let reasoning_guard = if engine_enforces_guard {
+        None
+    } else {
+        Some(
+            ReasoningBudgetAndLoopGuard::new(effective_effort, max_tokens, None)
+                .with_brevity_cue(brevity_cue),
+        )
+    };
     let created = unix_secs();
     let req_id = next_request_id("chatcmpl-oflo-", created);
 
@@ -3061,20 +3107,22 @@ async fn handle_chat_completions(
                             &telemetry,
                         );
                     });
-                    if !stop_filter.is_stopped()
-                        && reasoning_guard
-                            .observe_token(token_id, reasoning_parser.is_in_thinking())
-                            == GuardAction::InjectCloseThink
-                    {
-                        let close_delta = reasoning_parser.push("</think>\n");
-                        apply_reasoning_delta(
-                            close_delta,
-                            &mut reasoning_content,
-                            &mut parser,
-                            &mut content,
-                            &mut tool_calls,
-                            &telemetry,
-                        );
+                    if !stop_filter.is_stopped() {
+                        if let Some(ref mut guard) = reasoning_guard {
+                            if guard.observe_token(token_id, reasoning_parser.is_in_thinking())
+                                == GuardAction::InjectCloseThink
+                            {
+                                let close_delta = reasoning_parser.push("</think>\n");
+                                apply_reasoning_delta(
+                                    close_delta,
+                                    &mut reasoning_content,
+                                    &mut parser,
+                                    &mut content,
+                                    &mut tool_calls,
+                                    &telemetry,
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -3285,6 +3333,7 @@ async fn handle_completions(
                 max_tokens,
                 sampler,
                 stream: stream_flag,
+                reasoning_control: None,
             })
         })
         .await

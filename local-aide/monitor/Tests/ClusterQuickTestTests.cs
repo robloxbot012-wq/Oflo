@@ -760,6 +760,44 @@ public sealed class ClusterQuickTestTests : IDisposable
         Assert.Contains("169.254.12.2", banner);
     }
 
+    [Fact]
+    public async Task StreamChat_SeparatesReasoningContentAndFinalAnswerCleanly()
+    {
+        var handler = new ScriptedHttpHandler((req, _) =>
+        {
+            string sse =
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"37*40=1480\"}}]}\n\n" +
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\", +111=1591\"}}]}\n\n" +
+                "data: {\"choices\":[{\"delta\":{\"content\":\"37 * 43 = 1591\"}}]}\n\n" +
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":16},\"timings\":{\"predicted_per_second\":45.0}}\n\n" +
+                "data: [DONE]\n\n";
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(sse, Encoding.UTF8, "text/event-stream")
+            });
+        });
+
+        using var http = new HttpClient(handler);
+        var endpoint = ClusterPromptRouter.ResolveEndpoint(
+            OfloConfig.Default with { Role = OfloRole.Standalone },
+            new OfloSecrets());
+
+        var streamed = new StringBuilder();
+        var result = await LocalInferenceClient.StreamChatAsync(
+            endpoint,
+            "gguf/DeepSeek-V4.1-Flash-1214-UD-IQ1_S",
+            new[] { new Dictionary<string, string> { ["role"] = "user", ["content"] = "What is 37 * 43?" } },
+            maxTokens: 256,
+            prefixHash: "math1234",
+            http: http,
+            onToken: (piece, _) => streamed.Append(piece));
+
+        Assert.True(result.Ok, result.Error?.FormatSingleLine());
+        Assert.Equal("37*40=1480, +111=1591", result.ThinkingText);
+        Assert.Equal("37 * 43 = 1591", result.AnswerText);
+        Assert.Equal("[Thinking]\n37*40=1480, +111=1591\n\n[Answer]\n37 * 43 = 1591", streamed.ToString());
+    }
+
     private static void WriteMinimalGguf(string path, string arch)
     {
         using var fs = File.Create(path);

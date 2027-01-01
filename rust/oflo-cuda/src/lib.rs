@@ -1081,12 +1081,12 @@ mod tests {
             ("Q4_K", OfloQuantFormat::Q4K, &raw_q4k, &t128_q4k, false),
             ("Q5_K", OfloQuantFormat::Q5K, &raw_q5k, &t128_q5k, false),
             ("Q6_K", OfloQuantFormat::Q6K, &raw_q6k, &t128_q6k, false),
-            ("IQ4_XS", OfloQuantFormat::IQ4XS, &raw_iq4xs, &t128_iq4xs, false),
+            ("IQ4_XS", OfloQuantFormat::IQ4XS, &raw_iq4xs, &t128_iq4xs, true),
             ("IQ3_S", OfloQuantFormat::IQ3S, &raw_iq3s, &t128_iq3s, true),
             ("IQ2_XXS", OfloQuantFormat::IQ2XXS, &raw_iq2xxs, &t128_iq2xxs, true),
             ("IQ1_S", OfloQuantFormat::IQ1S, &raw_iq1s, &t128_iq1s, true),
             ("IQ1_M", OfloQuantFormat::IQ1M, &raw_iq1m, &t128_iq1m, true),
-            ("IQ4_NL", OfloQuantFormat::IQ4NL, &raw_iq4nl, &t128_iq4nl, false),
+            ("IQ4_NL", OfloQuantFormat::IQ4NL, &raw_iq4nl, &t128_iq4nl, true),
             ("MXFP4", OfloQuantFormat::MXFP4, &raw_mxfp4, &t128_mxfp4, false),
         ];
 
