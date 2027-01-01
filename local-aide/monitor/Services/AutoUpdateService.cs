@@ -1114,24 +1114,31 @@ public sealed class AutoUpdateService : IDisposable
 
             if (check.Asset == null)
             {
-                string upToDate = $"Up to date (v{_currentVersion}) · Taskbar app synced";
-                SaveState(prev with { LastCheckedUtc = DateTimeOffset.UtcNow, LastStatus = upToDate });
-                UpdateStatus(upToDate);
-                return new AutoUpdateApplyResult(true, false, upToDate, _currentVersion);
+                bool newerMissingAsset = IsNewerVersion(check.LatestVersion, _currentVersion)
+                    || (!string.IsNullOrWhiteSpace(check.Message)
+                        && check.Message.Contains("does not include", StringComparison.OrdinalIgnoreCase));
+                string statusMsg = newerMissingAsset
+                    ? check.Message
+                    : $"Up to date (v{_currentVersion}) · Taskbar app synced";
+                SaveState(prev with { LastCheckedUtc = DateTimeOffset.UtcNow, LastStatus = statusMsg });
+                UpdateStatus(statusMsg);
+                return new AutoUpdateApplyResult(!newerMissingAsset, false, statusMsg, check.LatestVersion);
             }
 
             string checksumsBody = await FetchChecksumsBodyAsync(check.Asset, ct).ConfigureAwait(false);
             string expectedSha = ParseSha256ForAsset(checksumsBody, check.Asset.AssetName);
             await TrySyncStrataEngineDropInAsync(check.Asset, checksumsBody, ct).ConfigureAwait(false);
-            // Strictly restrict same-version hotfix refresh to GitHub Releases so a LAN-pushed
+            // Strictly restrict background same-version hotfix refresh to GitHub Releases so a LAN-pushed
             // build (whose dynamic zip hash never equals GitHub SHA256SUMS.txt) never ping-pongs.
+            // On explicit manual [ Check Now ], allow syncing to a matching release if its SHA differs
+            // from the last installed release asset.
             bool fromLanPush = string.Equals(prev.LastSource, "lan-push", StringComparison.OrdinalIgnoreCase);
             bool sameVersionHotfix = !check.UpdateAvailable
-                && !fromLanPush
+                && (!fromLanPush || forceManual)
                 && CompareSemVer(check.LatestVersion, _currentVersion) == 0
                 && !string.IsNullOrWhiteSpace(expectedSha)
-                && !string.IsNullOrWhiteSpace(prev.InstalledAssetSha256)
-                && !expectedSha.Equals(prev.InstalledAssetSha256, StringComparison.OrdinalIgnoreCase);
+                && !expectedSha.Equals(prev.InstalledAssetSha256, StringComparison.OrdinalIgnoreCase)
+                && (forceManual || !string.IsNullOrWhiteSpace(prev.InstalledAssetSha256));
 
             if (!check.UpdateAvailable && !sameVersionHotfix)
             {
