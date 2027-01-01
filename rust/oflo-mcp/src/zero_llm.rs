@@ -647,14 +647,52 @@ fn normalize_posix_leading_slash(raw: &str) -> Option<String> {
     Some(format!("/{}", segs.join("/")))
 }
 
+fn normalize_windows_lexical(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    let is_drive = bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic();
+    if !is_drive && !trimmed.contains('\\') {
+        return None;
+    }
+    let unified = trimmed.replace('/', "\\");
+    let (prefix, rest) = if is_drive {
+        (unified[..2].to_string(), unified[2..].trim_start_matches('\\'))
+    } else {
+        (String::new(), unified.trim_start_matches('\\'))
+    };
+    let mut segs: Vec<&str> = Vec::new();
+    for part in rest.split('\\') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                segs.pop();
+            }
+            seg => segs.push(seg),
+        }
+    }
+    if prefix.is_empty() {
+        Some(segs.join("\\"))
+    } else {
+        Some(format!("{}\\{}", prefix, segs.join("\\")))
+    }
+}
+
 pub fn is_sensitive_write_path(target_path: &str) -> bool {
     static SENSITIVE_RX: OnceLock<Regex> = OnceLock::new();
     let rx = SENSITIVE_RX.get_or_init(|| {
         Regex::new(r"(?i)(?:^|[\\/])(?:\.ssh|\.gnupg|\.aws|\.git[\\/]hooks)(?:[\\/]|$)|^[a-z]:[\\/]windows(?:[\\/]|$)|^/(?:etc|bin|sbin|usr|boot|sys|proc)(?:/|$)").unwrap()
     });
     let trimmed = target_path.trim();
+    if rx.is_match(trimmed) {
+        return true;
+    }
     if let Some(posix_norm) = normalize_posix_leading_slash(trimmed) {
         if rx.is_match(&posix_norm) {
+            return true;
+        }
+    }
+    if let Some(win_norm) = normalize_windows_lexical(trimmed) {
+        if rx.is_match(&win_norm) {
             return true;
         }
     }

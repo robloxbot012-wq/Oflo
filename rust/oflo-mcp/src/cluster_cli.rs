@@ -449,6 +449,12 @@ pub async fn run_cluster_cli(args: &[String]) -> i32 {
     let as_json = has_flag(rest, "--json");
 
     match sub {
+        "help" | "--help" | "-h" => {
+            eprintln!(
+                "Usage: oflo-mcp cluster <sim|plan|probe|status|start|stop|rebalance|bench|train> [flags]"
+            );
+            0
+        }
         "sim" | "plan" => {
             let model_arg = flag_value(rest, "--model");
             let nodes_count = flag_value(rest, "--nodes")

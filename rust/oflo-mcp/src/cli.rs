@@ -32,9 +32,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub fn cmd_connect(args: &[String]) -> i32 {
     let target = args.first().map(String::as_str).unwrap_or("").trim();
-    if target.is_empty() {
+    if target.is_empty() || matches!(target, "--help" | "-h" | "help") {
         eprintln!("Usage: oflo-mcp connect <harness-id|all>");
-        return 2;
+        return if target.is_empty() { 2 } else { 0 };
     }
     let store = Arc::new(OfloConfigStore::new(OfloConfigStore::default_state_dir(), None));
     let svc = HarnessRegistryService::new(store);
@@ -62,9 +62,9 @@ pub fn cmd_connect(args: &[String]) -> i32 {
 
 pub fn cmd_disconnect(args: &[String]) -> i32 {
     let target = args.first().map(String::as_str).unwrap_or("").trim();
-    if target.is_empty() {
+    if target.is_empty() || matches!(target, "--help" | "-h" | "help") {
         eprintln!("Usage: oflo-mcp disconnect <harness-id|all>");
-        return 2;
+        return if target.is_empty() { 2 } else { 0 };
     }
     let store = Arc::new(OfloConfigStore::new(OfloConfigStore::default_state_dir(), None));
     let svc = HarnessRegistryService::new(store);
@@ -95,7 +95,11 @@ pub fn cmd_disconnect(args: &[String]) -> i32 {
     if res.ok { 0 } else { 1 }
 }
 
-pub fn cmd_status() -> i32 {
+pub fn cmd_status(args: &[String]) -> i32 {
+    if args.iter().any(|a| matches!(a.as_str(), "--help" | "-h" | "help")) {
+        eprintln!("Usage: oflo-mcp status [--json]");
+        return 0;
+    }
     let store = Arc::new(OfloConfigStore::new(OfloConfigStore::default_state_dir(), None));
     let cfg = store.load();
     let conn_role = cfg.effective_connectivity_role();
@@ -155,6 +159,10 @@ pub async fn cmd_models(args: &[String]) -> i32 {
     use oflo_core::{GgufCatalogService, HfDownloadManager};
 
     let sub = args.first().map(String::as_str).unwrap_or("list").trim();
+    if matches!(sub, "--help" | "-h" | "help") {
+        eprintln!("Usage: oflo-mcp models <list|scan|inspect|pull|cancel|use> [flags]");
+        return 0;
+    }
     let rest = if args.len() > 1 { &args[1..] } else { &[] };
     let store = Arc::new(OfloConfigStore::new(OfloConfigStore::default_state_dir(), None));
     let endpoints = resolve_lan_endpoints(&store);
@@ -368,6 +376,10 @@ pub async fn cmd_models(args: &[String]) -> i32 {
 
 /// Pure-Rust self-update checker (`oflo-mcp update [--check]`).
 pub async fn cmd_update(args: &[String]) -> i32 {
+    if args.iter().any(|a| matches!(a.as_str(), "--help" | "-h" | "help")) {
+        eprintln!("Usage: oflo-mcp update [--check]");
+        return 0;
+    }
     let check_only = args.iter().any(|a| a == "--check");
     let current = env!("CARGO_PKG_VERSION");
     let store = OfloConfigStore::new(OfloConfigStore::default_state_dir(), None);
@@ -920,6 +932,12 @@ pub fn execute_route_command(
 }
 
 pub fn cmd_route(args: &[String]) -> i32 {
+    if args.iter().any(|a| matches!(a.as_str(), "--help" | "-h" | "help")) {
+        eprintln!(
+            "Usage: oflo-mcp route [low|medium|aggressive] [--explain] [--classify <json>] [--repo <dir>] [--json]"
+        );
+        return 0;
+    }
     let store = OfloConfigStore::new(OfloConfigStore::default_state_dir(), None);
     match execute_route_command(&store, args) {
         Ok(val) => {
@@ -952,6 +970,10 @@ pub fn execute_doctor_command(
 }
 
 pub fn cmd_doctor(args: &[String]) -> i32 {
+    if args.iter().any(|a| matches!(a.as_str(), "--help" | "-h" | "help")) {
+        eprintln!("Usage: oflo-mcp doctor [--engine-dir <dir>] [--json]");
+        return 0;
+    }
     let mut engine_dir_override: Option<PathBuf> = None;
     let mut i = 0usize;
     while i < args.len() {
@@ -1367,6 +1389,10 @@ pub fn execute_graphify_roi_command(
 }
 
 pub fn cmd_graphify_roi(args: &[String]) -> i32 {
+    if args.iter().any(|a| matches!(a.as_str(), "--help" | "-h" | "help")) {
+        eprintln!("Usage: oflo-mcp graphify-roi [--dir <repo>] [--query <q>] [--file <rel>]");
+        return 0;
+    }
     let store = OfloConfigStore::new(OfloConfigStore::default_state_dir(), None);
     match execute_graphify_roi_command(&store, args) {
         Ok(val) => {
@@ -1875,6 +1901,10 @@ pub fn execute_bench_command(args: &[String]) -> Result<Value, (i32, String)> {
 }
 
 pub fn cmd_bench(args: &[String]) -> i32 {
+    if args.iter().any(|a| matches!(a.as_str(), "--help" | "-h" | "help")) {
+        eprintln!("Usage: oflo-mcp bench [--repo <dir>] [--telemetry <path>]");
+        return 0;
+    }
     match execute_bench_command(args) {
         Ok(val) => {
             println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
@@ -3050,6 +3080,10 @@ pub async fn execute_eval_ab_command(args: &[String]) -> Result<Value, (i32, Str
 }
 
 pub async fn cmd_eval_ab(args: &[String]) -> i32 {
+    if args.iter().any(|a| matches!(a.as_str(), "--help" | "-h" | "help")) {
+        eprintln!("Usage: oflo-mcp eval-ab [--dataset <jsonl>] [--live]");
+        return 0;
+    }
     match execute_eval_ab_command(args).await {
         Ok(val) => {
             println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());

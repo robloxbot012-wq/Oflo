@@ -35,6 +35,14 @@ fn main() {
         "version" | "--version" | "-v" => {
             println!("jstack-fast 1.0.0");
         }
+        "--help" | "-h" | "help" => {
+            eprintln!("jstack-fast v1.0.0 — Native Rust JStack hot-path engine");
+            eprintln!("Commands:");
+            eprintln!("  jstack-fast hook <command|read|write|swarm|post-compress|track> [--host <h>] [--mode <m>]");
+            eprintln!("  jstack-fast graphify-hook --host <h> --event <e> [--mode <m>]");
+            eprintln!("  jstack-fast macro <skeleton|repomap|search> [...]");
+            eprintln!("  jstack-fast version");
+        }
         other => {
             eprintln!("Unknown subcommand: {other}");
             std::process::exit(2);

@@ -403,7 +403,7 @@ test("register-startup.ps1 and build-oflo.ps1 contain Offload Start Menu, App Pa
   assert.match(buildPs, /Join-Path \$targetDir 'app\.ico'/);
 });
 
-test("--node and --role node --dry-run produce dedicated OfloNode appliance plan with Aggressive + ClusterAppliance and zero harness bloat", () => {
+test("--node and --role node --dry-run produce unified Cluster appliance plan with zero disk mutations", () => {
   withTempDir((tmp) => {
     const stateDir = join(tmp, "node-state");
     const installDir = join(tmp, "node-install");
@@ -418,46 +418,33 @@ test("--node and --role node --dry-run produce dedicated OfloNode appliance plan
       const plan = JSON.parse(res.stdout);
       assert.equal(plan.ok, true);
       assert.equal(plan.mode, "dry-run");
-      assert.equal(plan.applianceMode, true);
-      assert.equal(plan.product, "OfloNode");
-      assert.equal(plan.role, "Node");
-      assert.equal(plan.harnessesWired, false);
+      assert.equal(plan.role, "Cluster");
       assert.equal(plan.mutations, "none");
       assert.equal(plan.installDir, installDir);
       assert.equal(plan.stateDir, stateDir);
-      assert.deepEqual(plan.includedComponents, ["OfloNode.exe", "oflo-node.exe", "server-mode/"]);
-      assert.ok(plan.excludedComponents.includes("harnesses.json"));
-      assert.ok(plan.excludedComponents.includes("oflo-mcp.exe"));
-      assert.ok(plan.excludedComponents.includes("Oflo.exe"));
-
-      assert.equal(plan.serverMode.enabledByDefault, true);
-      assert.equal(plan.serverMode.level, "Aggressive");
-      assert.equal(plan.serverMode.profile, "DedicatedAI");
-      assert.equal(plan.serverMode.clusterAppliance, true);
-      assert.equal(plan.serverMode.allowThisHost, true);
-      assert.deepEqual(plan.serverMode.firewallPorts, [11434, 11435, 11437, 11438, 11440, 11442, 29500, 50052]);
-      assert.match(plan.serverMode.applyCommand, /-Level Aggressive -ClusterAppliance/);
-
+      assert.equal(plan.flags.connectAll, false);
       assert.ok(Array.isArray(plan.steps) && plan.steps.length === 4);
-      const step4 = plan.steps.find((s) => s.id === "startup-and-launch-node");
-      assert.equal(step4?.windowsRegistration?.displayName, "OfloNode");
-      assert.equal(step4?.windowsRegistration?.appUserModelId, "Oflo.Node");
+      assert.ok(plan.steps[0].targets?.binaries?.includes("oflo-mcp.exe"));
+      assert.ok(plan.steps[0].targets?.binaries?.includes("oflo-engine.exe"));
+      const step4 = plan.steps.find((s) => s.id === "startup-and-launch");
+      assert.equal(step4?.windowsRegistration?.displayName, "Oflo");
+      assert.equal(step4?.windowsRegistration?.appUserModelId, "Oflo.Desktop");
 
       // Zero disk mutations
       assert.equal(existsSync(stateDir), false, "node dry-run must not create stateDir");
       assert.equal(existsSync(installDir), false, "node dry-run must not create installDir");
     }
 
-    // --node --from-source uses scripts/build-oflo-node.ps1 and --no-server-mode toggles enabledByDefault=false
+    // --node --from-source uses unified scripts/build-oflo.ps1
     const srcRes = runCli(
-      ["--node", "--from-source", "--no-server-mode", "--dry-run", "--dir", installDir],
+      ["--node", "--from-source", "--dry-run", "--dir", installDir],
       { LOCAL_AIDE_STATE_DIR: stateDir }
     );
     assert.equal(srcRes.status, 0, srcRes.stderr);
     const srcPlan = JSON.parse(srcRes.stdout);
     assert.equal(srcPlan.source, "source");
-    assert.equal(srcPlan.serverMode.enabledByDefault, false);
-    assert.match(srcPlan.steps[0].command, /build-oflo-node\.ps1/);
+    assert.equal(srcPlan.role, "Cluster");
+    assert.match(srcPlan.steps[0].command, /build-oflo\.ps1/);
 
     // Invalid flag combinations fail fast with clear error
     const badCombo1 = runCli(["--node", "--role", "client", "--dry-run"], { LOCAL_AIDE_STATE_DIR: stateDir });
@@ -493,7 +480,7 @@ test("update --overwrite targets taskbar-pinned Oflo installs and bundles all cl
   assert.ok(!RUST_BIN_NAMES.includes("oflo-node.exe"), "RUST_BIN_NAMES must not include retired oflo-node.exe");
 
   const stdDist = resolveInstallDirFromShortcutTarget("C:\\Users\\alice\\CustomOflo\\dist\\Oflo.exe", "oflo");
-  assert.equal(stdDist?.installDir, resolve("C:\\Users\\alice\\CustomOflo"));
+  assert.equal(stdDist?.installDir, "C:\\Users\\alice\\CustomOflo");
   assert.equal(stdDist?.isMonitorDist, false);
   assert.equal(stdDist?.isFlat, false);
 
@@ -501,11 +488,11 @@ test("update --overwrite targets taskbar-pinned Oflo installs and bundles all cl
     "C:\\Users\\alice\\Work\\Offload\\local-aide\\monitor\\dist\\Oflo.exe",
     "oflo"
   );
-  assert.equal(monDist?.installDir, resolve("C:\\Users\\alice\\Work\\Offload"));
+  assert.equal(monDist?.installDir, "C:\\Users\\alice\\Work\\Offload");
   assert.equal(monDist?.isMonitorDist, true);
 
   const nodePin = resolveInstallDirFromShortcutTarget("D:\\ClusterBox\\OfloNode.exe", "node");
-  assert.equal(nodePin?.installDir, resolve("D:\\ClusterBox"));
+  assert.equal(nodePin?.installDir, "D:\\ClusterBox");
   assert.equal(resolveInstallDirFromShortcutTarget("C:\\Windows\\notepad.exe", "oflo"), null);
   assert.equal(resolveInstallDirFromShortcutTarget("C:\\Users\\alice\\dist\\Oflo.exe", "node"), null);
 
@@ -539,16 +526,16 @@ test("update --overwrite targets taskbar-pinned Oflo installs and bundles all cl
     assert.equal(explicitPlan.installDir, explicitDir);
     assert.equal(explicitPlan.detectedFrom, null);
 
-    // Dedicated OfloNode pin detection
-    const pinnedNodeRoot = join(tmp, "PinnedNode");
+    // --node update uses unified Oflo pin detection
+    const pinnedNodeRoot = join(tmp, "PinnedCluster");
     const nodeUpd = runCli(["update", "--node", "--overwrite", "--dry-run"], {
       LOCAL_AIDE_STATE_DIR: stateDir,
-      OFLO_PINNED_TARGET_OVERRIDE: join(pinnedNodeRoot, "OfloNode.exe"),
+      OFLO_PINNED_TARGET_OVERRIDE: join(pinnedNodeRoot, "dist", "Oflo.exe"),
     });
     assert.equal(nodeUpd.status, 0, nodeUpd.stderr);
     const nodePlan = JSON.parse(nodeUpd.stdout);
     assert.equal(nodePlan.action, "update");
-    assert.equal(nodePlan.applianceMode, true);
+    assert.equal(nodePlan.role, "Cluster");
     assert.equal(nodePlan.installDir, pinnedNodeRoot);
     assert.equal(nodePlan.detectedFrom, "env-override");
     assert.equal(nodePlan.flags.overwrite, true);

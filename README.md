@@ -18,10 +18,10 @@ Keep frontier cloud models (Anthropic Claude Pro/Max, OpenAI Codex/ChatGPT, Goog
 # Install prebuilt binaries & launch Offload in seconds (no Rust or .NET SDK required)
 npx github:robloxbot012-wq/Oflo
 
-# Install directly as a LAN GPU Server, Client PC, or Dedicated Cluster Appliance (`OfloNode`)
+# Install directly as a LAN GPU Server, Client PC, or Dedicated Cluster appliance
 npx github:robloxbot012-wq/Oflo --role server --route medium
 npx github:robloxbot012-wq/Oflo --role client --route medium
-npx github:robloxbot012-wq/Oflo --node                    # Standalone dedicated Cluster PC appliance
+npx github:robloxbot012-wq/Oflo --node                    # Unified Oflo cluster appliance (role=Cluster)
 npx github:robloxbot012-wq/Oflo --node --dry-run          # Preview without mutating host settings
 
 # Or install CLI globally
@@ -80,13 +80,13 @@ Pool VRAM, host RAM, and fast NVMe storage across multiple PCs on your private L
   - **Ethernet-First Transport (`Auto | EthernetDirect | EthernetSwitch | MixedLan`):** Automatically discovers and prefers physical wired Ethernet — including zero-router **direct Ethernet-to-Ethernet cables (`169.254.0.0/16`)** while keeping internet Wi-Fi untouched and rejecting public/VPN/Tailscale (`100.64.0.0/10`) peers.
   - **Main Server Auto Fastest-Drive Routing:** Benchmarks local NVMe, SATA SSD, and HDD volumes and automatically stages/routes GGUF model weights and Engram tables from the fastest eligible drive on the main Server PC (with 1-click manual drive override).
   - **Lossless Rollback Netcode (`oflo-netcode` + `oflo-verifyd`):** Wired Backbone PCs hold stationary contiguous model layers behind Coordinator-IP-pinned **`rpc_guard` (`:50052` → `127.0.0.1:50053`)** while hot-swappable Wi-Fi laptops or spare GPUs act as **Elastic Helpers (`:11440`)** pre-speculating branches asynchronously behind Backbone verification. Loopback-only **`oflo-verifyd` (`127.0.0.1:11441`)** loads upstream `llama.dll` + `ggml-rpc` at runtime for strictly lossless full-vocabulary rejection sampling and $O(1)$ `llama_memory_seq_rm` KV rollback (verified bit-identical on RTX 5080 with zero-error mid-stream helper disconnects and automatic local fallback).
-- **Standalone Dedicated Cluster PC Appliance (`OfloNode`):** Spare cluster PCs do not need the full Oflo IDE/harness/training stack. Install or build the lean `OfloNode` appliance (`OfloNode.exe` + `oflo-node.exe` + `server-mode/`):
+- **Standalone Dedicated Cluster PC Appliance:** Spare cluster PCs install the unified Oflo stack (`Oflo.exe` + `oflo-mcp.exe` daemon on `:11438`) with `--node` / `--role cluster`:
   ```powershell
   # 1-command dedicated cluster PC install (or build from source):
   npx github:robloxbot012-wq/Oflo --node
-  powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-oflo-node.ps1
+  powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-oflo.ps1
   ```
-  `OfloNode` enables **Oflo Proprietary Server Mode (`Aggressive` / `DedicatedAI`)** and the allowlist-guarded VRAM/RAM background process sweeper (`-ClusterAppliance`) by default, with full 1-click rollback via `Restore Desktop Baseline` or `oflo-node.exe --restore-server-mode`.
+  Cluster appliance mode writes `role=Cluster` and uses the authoritative `:11438` control plane.
 - **`oflo-mcp` Cluster CLI:**
   ```powershell
   oflo-mcp cluster probe --json                                         # Inspect local GPU, RAM, NICs, NVMe drives

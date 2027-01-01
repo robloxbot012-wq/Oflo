@@ -339,6 +339,10 @@ fn plan_to_dry_run_json(plan: &EngineRuntimePlan) -> Value {
 }
 
 pub async fn run_cli(args: &[String]) -> i32 {
+    if args.iter().any(|a| matches!(a.as_str(), "--help" | "-h" | "help")) {
+        eprintln!("Usage: oflo-mcp switch-engine --model <tag> [--slots <auto|1..8>] [--dry-run]");
+        return 0;
+    }
     let opts = match parse_switch_engine_args(args) {
         Ok(o) => o,
         Err(e) => {
@@ -456,6 +460,10 @@ pub async fn run_cli(args: &[String]) -> i32 {
 }
 
 pub async fn run_start_engine_cli(args: &[String]) -> i32 {
+    if args.iter().any(|a| matches!(a.as_str(), "--help" | "-h" | "help")) {
+        eprintln!("Usage: oflo-mcp start-engine [--model <tag>] [--slots <auto|1..8>] [--dry-run]");
+        return 0;
+    }
     let mut opts = match parse_engine_args(
         args,
         false,
