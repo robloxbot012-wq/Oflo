@@ -497,20 +497,33 @@ pub fn check_loopback_only(remote_ip: IpAddr) -> Result<(), axum::response::Resp
     Ok(())
 }
 
+/// Parses an RFC 6750 `Authorization` value with a case-insensitive `Bearer` scheme.
+pub fn parse_authorization_bearer(auth: &str) -> Option<String> {
+    let trimmed = auth.trim();
+    let (scheme, rest) = trimmed.split_once(|c: char| c.is_ascii_whitespace())?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let tok = rest.trim();
+    if tok.is_empty() {
+        None
+    } else {
+        Some(tok.to_string())
+    }
+}
+
 /// Extracts Bearer token from `Authorization: Bearer <tok>` or `X-Local-Aide-Token`.
 pub fn extract_bearer_token(headers: &axum::http::HeaderMap) -> Option<String> {
     if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
-        if let Some(tok) = auth
-            .strip_prefix("Bearer ")
-            .or_else(|| auth.strip_prefix("bearer "))
-        {
-            return Some(tok.trim().to_string());
+        if let Some(tok) = parse_authorization_bearer(auth) {
+            return Some(tok);
         }
     }
     headers
         .get("x-local-aide-token")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 /// Strict LAN boundary + loopback-or-Bearer-token check migrated out of legacy `lan_server.rs`.
@@ -1401,6 +1414,42 @@ mod tests {
         assert_eq!(
             classify_linux_sysfs_adapter("tailscale0", 65534, false, -1),
             (LinkClass::Unknown, 0, true)
+        );
+    }
+
+    #[test]
+    fn extract_bearer_token_accepts_rfc6750_scheme_and_local_aide_header() {
+        use axum::http::{HeaderMap, HeaderValue};
+
+        assert_eq!(
+            parse_authorization_bearer("BEARER  tok-value-1234567890").as_deref(),
+            Some("tok-value-1234567890")
+        );
+        assert_eq!(
+            parse_authorization_bearer("Bearer\ttok-tab-123456789012").as_deref(),
+            Some("tok-tab-123456789012")
+        );
+        assert!(parse_authorization_bearer("Basic abc").is_none());
+        assert!(parse_authorization_bearer("Bearer").is_none());
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer lan-token-abcdefghijklmnopqrstuvwxyz"),
+        );
+        assert_eq!(
+            extract_bearer_token(&headers).as_deref(),
+            Some("lan-token-abcdefghijklmnopqrstuvwxyz")
+        );
+
+        let mut alt = HeaderMap::new();
+        alt.insert(
+            "x-local-aide-token",
+            HeaderValue::from_static(" aide-token-abcdefghijklmnopqrstuv "),
+        );
+        assert_eq!(
+            extract_bearer_token(&alt).as_deref(),
+            Some("aide-token-abcdefghijklmnopqrstuv")
         );
     }
 

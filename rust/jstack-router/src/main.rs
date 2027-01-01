@@ -2858,15 +2858,45 @@ fn check_router_peer_policy(state: &AppState, peer_ip: std::net::IpAddr) -> Resu
     policy.check_http_peer(peer_ip)
 }
 
+fn expected_router_host_token(store: &OfloConfigStore) -> Option<String> {
+    let secrets = store.load_secrets();
+    let trimmed = secrets.host_auth_token.trim();
+    if trimmed.len() >= 24 {
+        return Some(trimmed.to_string());
+    }
+    let gw = store.state_dir().join("gateway-token.txt");
+    if let Ok(raw) = fs::read_to_string(gw) {
+        let tok = raw.trim();
+        if tok.len() >= 24 {
+            return Some(tok.to_string());
+        }
+    }
+    None
+}
+
+fn check_router_request_auth(
+    state: &AppState,
+    peer_ip: std::net::IpAddr,
+    headers: &HeaderMap,
+) -> Result<(), Response> {
+    check_router_peer_policy(state, peer_ip)?;
+    let expected = expected_router_host_token(&state.oflo_store);
+    oflo_core::lan_policy::verify_loopback_or_bearer(peer_ip, headers, expected.as_deref())
+}
+
 async fn router_lan_policy_middleware(
     State(state): State<Arc<AppState>>,
     req: Request,
     next: Next,
 ) -> Response {
-    if let Some(ConnectInfo(addr)) = req.extensions().get::<ConnectInfo<SocketAddr>>() {
-        if let Err(resp) = check_router_peer_policy(&state, addr.ip()) {
-            return resp;
-        }
+    let Some(ConnectInfo(addr)) = req.extensions().get::<ConnectInfo<SocketAddr>>() else {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            json!({ "ok": false, "error": "missing_peer_identity" }),
+        );
+    };
+    if let Err(resp) = check_router_request_auth(&state, addr.ip(), req.headers()) {
+        return resp;
     }
     next.run(req).await
 }

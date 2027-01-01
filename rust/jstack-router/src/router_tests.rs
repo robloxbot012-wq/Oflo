@@ -2806,3 +2806,39 @@ async fn lan_policy_middleware_blocks_tailscale_and_wan_and_enforces_standalone_
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn lan_router_requires_bearer_for_non_loopback_peers() {
+    let tmp = std::env::temp_dir().join(format!(
+        "jstack-router-lan-bearer-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let state = test_state(EngineConfig::default(), 11436, tmp.clone());
+    let mut cfg = OfloConfig::default();
+    cfg.set_connectivity_role(ConnectivityRole::LanHost);
+    state.oflo_store.save(cfg, false).unwrap();
+    let token = state
+        .oflo_store
+        .ensure_host_auth_token()
+        .expect("host token");
+
+    let lan_ip: std::net::IpAddr = "192.168.1.44".parse().unwrap();
+    let empty = HeaderMap::new();
+    let denied = check_router_request_auth(&state, lan_ip, &empty).unwrap_err();
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+
+    let mut ok_headers = HeaderMap::new();
+    ok_headers.insert(
+        header::AUTHORIZATION,
+        format!("Bearer {token}").parse().unwrap(),
+    );
+    assert!(check_router_request_auth(&state, lan_ip, &ok_headers).is_ok());
+
+    let loopback: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    assert!(check_router_request_auth(&state, loopback, &empty).is_ok());
+
+    let _ = fs::remove_dir_all(&tmp);
+}

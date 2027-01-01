@@ -535,3 +535,58 @@ async fn github_device_flow_mock_and_payload_parser() {
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn github_device_flow_rejects_unverified_identity_and_empty_codes() {
+    use axum::{routing::{get, post}, Json, Router};
+    use oflo_core::github::DeviceFlowPollOutcome;
+
+    let app = Router::new()
+        .route(
+            "/login/device/code",
+            post(|| async {
+                Json(serde_json::json!({
+                    "device_code": "",
+                    "user_code": "ABCD-1234",
+                    "verification_uri": "https://github.com/login/device",
+                    "expires_in": 900,
+                    "interval": 5
+                }))
+            }),
+        )
+        .route(
+            "/login/oauth/access_token",
+            post(|| async { Json(serde_json::json!({ "access_token": "gho_unverified_tok" })) }),
+        )
+        .route(
+            "/user",
+            get(|| async { axum::http::StatusCode::UNAUTHORIZED }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(OfloConfigStore::new(tmp.path().join("state"), None));
+    let base = format!("http://{addr}");
+    let auth = GitHubAuthService::new(Arc::clone(&store))
+        .with_endpoints(&base, &base)
+        .with_client_id("Iv1.testclientid");
+
+    let start_err = auth.start_device_flow().await.expect_err("empty device_code");
+    assert!(start_err.contains("missing device_code"));
+
+    match auth.poll_device_flow("dev-code-unverified").await {
+        DeviceFlowPollOutcome::Error(msg) => {
+            assert!(msg.contains("identity lookup failed"), "{msg}");
+        }
+        other => panic!("expected identity failure, got {other:?}"),
+    }
+    assert!(store.load_secrets().github_access_token.is_empty());
+    assert!(store.load_secrets().github_login.is_empty());
+
+    srv.abort();
+}
