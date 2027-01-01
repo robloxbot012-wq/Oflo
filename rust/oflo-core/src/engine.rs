@@ -18,6 +18,7 @@ use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_ENGINE_HOST: &str = "127.0.0.1";
@@ -1478,6 +1479,55 @@ pub fn stop_llama_server_only(state_dir: &Path) -> EngineStopResult {
     stop_llama_server_only_on_port(state_dir, DEFAULT_ENGINE_PORT)
 }
 
+fn process_image_matches_engine(pid: u32) -> bool {
+    resilience::query_process_image_name(pid)
+        .map(|img| {
+            let low = img.to_ascii_lowercase();
+            low.contains("oflo-engine") || low.contains("llama-server")
+        })
+        .unwrap_or(false)
+}
+
+fn kill_live_engine_pid_file(
+    pid_path: &Path,
+    seen_pids: &mut Vec<u32>,
+    stopped: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) {
+    let cleanup = resilience::cleanup_stale_pid_file(pid_path);
+    if let Some(pid) = cleanup.live_pid {
+        // Recycled PIDs belonging to unrelated applications must never be killed.
+        if process_image_matches_engine(pid) && !seen_pids.contains(&pid) {
+            seen_pids.push(pid);
+            kill_single_llama_pid(pid, stopped, warnings);
+        }
+        let _ = fs::remove_file(pid_path);
+    }
+}
+
+fn terminate_live_engine_pid_files(state_dir: &Path) {
+    for name in ["llama-server.pid", "oflo-engine.pid"] {
+        let pid_path = state_dir.join(name);
+        let cleanup = resilience::cleanup_stale_pid_file(&pid_path);
+        if let Some(pid) = cleanup.live_pid {
+            if process_image_matches_engine(pid) {
+                kill_pid_best_effort(pid);
+            }
+            let _ = fs::remove_file(&pid_path);
+        }
+    }
+}
+
+fn wait_for_port_free(port: u16, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
 #[cfg(windows)]
 fn find_listening_llama_server_pids_on_port(port: u16) -> Vec<u32> {
     let mut cmd = Command::new("netstat");
@@ -1563,7 +1613,22 @@ fn kill_single_llama_pid(pid: u32, stopped: &mut Vec<String>, warnings: &mut Vec
         let _ = Command::new("kill")
             .args(["-TERM", &pid.to_string()])
             .status();
-        stopped.push(format!("llama-server(pid={pid})"));
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < deadline {
+            if !is_process_alive(pid) {
+                stopped.push(format!("llama-server(pid={pid})"));
+                return;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let _ = Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status();
+        if !is_process_alive(pid) {
+            stopped.push(format!("llama-server(pid={pid})"));
+        } else {
+            warnings.push(format!("failed to stop llama-server pid {pid}"));
+        }
     }
 }
 
@@ -1571,43 +1636,44 @@ pub fn stop_llama_server_only_on_port(state_dir: &Path, engine_port: u16) -> Eng
     let mut stopped = Vec::new();
     let mut warnings = Vec::new();
     let mut seen_pids = Vec::new();
-    let pid_path = state_dir.join("llama-server.pid");
-    let cleanup = resilience::cleanup_stale_pid_file(&pid_path);
-    if let Some(pid) = cleanup.live_pid {
-        // Verify the live PID still belongs to an Oflo/llama engine before terminating so a
-        // recycled OS PID belonging to an unrelated application is never killed.
-        let image_matches = resilience::query_process_image_name(pid)
-            .map(|img| {
-                let low = img.to_ascii_lowercase();
-                low.contains("oflo-engine") || low.contains("llama-server")
-            })
-            .unwrap_or(true);
-        if image_matches {
-            seen_pids.push(pid);
-            kill_single_llama_pid(pid, &mut stopped, &mut warnings);
-        }
-        let _ = fs::remove_file(&pid_path);
-    }
-    let _ = resilience::cleanup_stale_pid_file(&state_dir.join("oflo-engine.pid"));
+    kill_live_engine_pid_file(
+        &state_dir.join("llama-server.pid"),
+        &mut seen_pids,
+        &mut stopped,
+        &mut warnings,
+    );
+    // Native oflo-engine writes `oflo-engine.pid`; ignoring a live PID here left the
+    // previous process running across verifyd swaps and strata restarts.
+    kill_live_engine_pid_file(
+        &state_dir.join("oflo-engine.pid"),
+        &mut seen_pids,
+        &mut stopped,
+        &mut warnings,
+    );
 
-    #[cfg(windows)]
-    {
-        // Fast <0.1ms port-free gate: skip slow netstat/tasklist spawns when port is already free.
-        if std::net::TcpListener::bind(("127.0.0.1", engine_port)).is_err() {
+    if std::net::TcpListener::bind(("127.0.0.1", engine_port)).is_err() {
+        #[cfg(windows)]
+        {
             for pid in find_listening_llama_server_pids_on_port(engine_port) {
                 if !seen_pids.contains(&pid) {
                     seen_pids.push(pid);
                     kill_single_llama_pid(pid, &mut stopped, &mut warnings);
                 }
             }
-            let deadline = std::time::Instant::now() + Duration::from_millis(1800);
-            while std::time::Instant::now() < deadline {
-                if std::net::TcpListener::bind(("127.0.0.1", engine_port)).is_ok() {
-                    break;
+        }
+        #[cfg(not(windows))]
+        {
+            for proc_info in resilience::list_listening_processes_on_port(engine_port) {
+                let low = proc_info.image_name.to_ascii_lowercase();
+                if (low.contains("oflo-engine") || low.contains("llama-server"))
+                    && !seen_pids.contains(&proc_info.pid)
+                {
+                    seen_pids.push(proc_info.pid);
+                    kill_single_llama_pid(proc_info.pid, &mut stopped, &mut warnings);
                 }
-                std::thread::sleep(Duration::from_millis(25));
             }
         }
+        wait_for_port_free(engine_port, Duration::from_millis(1800));
     }
 
     EngineStopResult {
@@ -1694,32 +1760,42 @@ pub fn stop_verifyd_if_running(state_dir: &Path, verifyd_port: u16) -> EngineSto
     let mut warnings = Vec::new();
     let mut seen_pids = Vec::new();
     let pid_path = state_dir.join("oflo-verifyd.pid");
-    if let Ok(raw) = fs::read_to_string(&pid_path) {
-        if let Ok(pid) = raw.trim().parse::<u32>() {
-            if pid > 0 {
-                seen_pids.push(pid);
-                kill_single_llama_pid(pid, &mut stopped, &mut warnings);
-            }
+    let cleanup = resilience::cleanup_stale_pid_file(&pid_path);
+    if let Some(pid) = cleanup.live_pid {
+        let image_matches = resilience::query_process_image_name(pid)
+            .map(|img| img.to_ascii_lowercase().contains("oflo-verifyd"))
+            .unwrap_or(false);
+        if image_matches {
+            seen_pids.push(pid);
+            kill_single_llama_pid(pid, &mut stopped, &mut warnings);
         }
         let _ = fs::remove_file(&pid_path);
     }
-    #[cfg(windows)]
-    {
-        if std::net::TcpListener::bind(("127.0.0.1", verifyd_port)).is_err() {
+    if std::net::TcpListener::bind(("127.0.0.1", verifyd_port)).is_err() {
+        #[cfg(windows)]
+        {
             for pid in find_listening_pids_matching_image_on_port(verifyd_port, "oflo-verifyd") {
                 if !seen_pids.contains(&pid) {
                     seen_pids.push(pid);
                     kill_single_llama_pid(pid, &mut stopped, &mut warnings);
                 }
             }
-            let deadline = std::time::Instant::now() + Duration::from_millis(1500);
-            while std::time::Instant::now() < deadline {
-                if std::net::TcpListener::bind(("127.0.0.1", verifyd_port)).is_ok() {
-                    break;
+        }
+        #[cfg(not(windows))]
+        {
+            for proc_info in resilience::list_listening_processes_on_port(verifyd_port) {
+                if proc_info
+                    .image_name
+                    .to_ascii_lowercase()
+                    .contains("oflo-verifyd")
+                    && !seen_pids.contains(&proc_info.pid)
+                {
+                    seen_pids.push(proc_info.pid);
+                    kill_single_llama_pid(proc_info.pid, &mut stopped, &mut warnings);
                 }
-                std::thread::sleep(Duration::from_millis(25));
             }
         }
+        wait_for_port_free(verifyd_port, Duration::from_millis(1500));
     }
     EngineStopResult {
         ok: true,
@@ -2060,7 +2136,7 @@ pub fn spawn_oflo_engine_with_job(
     engine_port: u16,
     model_path: &str,
 ) -> Result<crate::cluster::supervisor::ZeroZombieChildGuard, String> {
-    let _ = resilience::cleanup_stale_pid_file(&state_dir.join("oflo-engine.pid"));
+    terminate_live_engine_pid_files(state_dir);
     if let resilience::PortRemediationOutcome::BlockedByExternal { port, blockers } =
         resilience::remediate_port_squatter(
             engine_port,
@@ -2109,7 +2185,17 @@ pub fn spawn_jstack_router_with_job(
     daemon_epoch: u64,
 ) -> Result<crate::cluster::supervisor::ZeroZombieChildGuard, String> {
     fs::create_dir_all(state_dir).map_err(|e| e.to_string())?;
-    let _ = resilience::cleanup_stale_pid_file(&state_dir.join("jstack-router.pid"));
+    let router_pid_path = state_dir.join("jstack-router.pid");
+    let router_cleanup = resilience::cleanup_stale_pid_file(&router_pid_path);
+    if let Some(pid) = router_cleanup.live_pid {
+        let image_matches = resilience::query_process_image_name(pid)
+            .map(|img| img.to_ascii_lowercase().contains("jstack-router"))
+            .unwrap_or(false);
+        if image_matches {
+            kill_pid_best_effort(pid);
+        }
+        let _ = fs::remove_file(&router_pid_path);
+    }
     if let resilience::PortRemediationOutcome::BlockedByExternal { port, blockers } =
         resilience::remediate_port_squatter(
             router_port,
@@ -2167,8 +2253,7 @@ pub fn spawn_llama_server_configured(
     model_path: &str,
 ) -> Result<u32, String> {
     fs::create_dir_all(state_dir).map_err(|e| e.to_string())?;
-    let _ = resilience::cleanup_stale_pid_file(&state_dir.join("llama-server.pid"));
-    let _ = resilience::cleanup_stale_pid_file(&state_dir.join("oflo-engine.pid"));
+    terminate_live_engine_pid_files(state_dir);
     if let resilience::PortRemediationOutcome::BlockedByExternal { port, blockers } =
         resilience::remediate_port_squatter(
             engine_port,
@@ -2242,9 +2327,11 @@ pub fn stop_engine_stack() -> EngineStopResult {
 
     #[cfg(not(windows))]
     {
+        // `-x` matches the process name exactly. `-f` matched any command line containing
+        // the substring and could kill unrelated shells, editors, or test runners.
         for img in ["jstack-router", "oflo-engine", "oflo-rpc", "oflo-verifyd"] {
             let status = Command::new("pkill")
-                .args(["-f", img])
+                .args(["-x", img])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -2255,6 +2342,17 @@ pub fn stop_engine_stack() -> EngineStopResult {
                 Err(e) => warnings.push(format!("pkill {img}: {e}")),
             }
         }
+    }
+
+    let state_dir = OfloConfigStore::default_state_dir();
+    for name in [
+        "oflo-engine.pid",
+        "llama-server.pid",
+        "jstack-router.pid",
+        "oflo-verifyd.pid",
+        "oflo-rpc.pid",
+    ] {
+        let _ = fs::remove_file(state_dir.join(name));
     }
 
     EngineStopResult {
@@ -2349,14 +2447,24 @@ pub async fn start_engine_stack(
         })?;
 
     let router_log_path = state_dir.join("llama-router.log");
-    let r_stdout = OpenOptions::new()
+    let r_stdout = match OpenOptions::new()
         .create(true)
         .append(true)
         .open(&router_log_path)
-        .map_err(|e| format!("Failed opening {}: {e}", router_log_path.display()))?;
-    let r_stderr = r_stdout
-        .try_clone()
-        .map_err(|e| format!("Failed cloning router log handle: {e}"))?;
+    {
+        Ok(f) => f,
+        Err(e) => {
+            kill_pid_best_effort(engine_pid);
+            return Err(format!("Failed opening {}: {e}", router_log_path.display()));
+        }
+    };
+    let r_stderr = match r_stdout.try_clone() {
+        Ok(f) => f,
+        Err(e) => {
+            kill_pid_best_effort(engine_pid);
+            return Err(format!("Failed cloning router log handle: {e}"));
+        }
+    };
 
     let mut r_cmd = Command::new(&router_bin);
     r_cmd

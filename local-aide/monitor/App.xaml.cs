@@ -171,9 +171,9 @@ public partial class App : System.Windows.Application
         _showAckEvent = new EventWaitHandle(false, EventResetMode.AutoReset, "OfloShowAckEvent");
         if (!createdNew)
         {
+            bool acked = false;
             if (!startMinimized)
             {
-                bool acked = false;
                 try
                 {
                     _showAckEvent.Reset();
@@ -181,32 +181,38 @@ public partial class App : System.Windows.Application
                     acked = _showAckEvent.WaitOne(2500);
                 }
                 catch { }
+            }
+            else
+            {
+                // Login auto-start (`--minimized`) must still recover a hung primary instance.
+                // Do not raise OfloShowEvent here: a healthy primary should stay in the tray.
+                acked = ExistingOfloInstanceIsResponding();
+            }
 
-                if (!acked)
+            if (!acked)
+            {
+                // Existing instance failed to respond on its UI thread — recover cleanly so the user can always open Oflo.
+                int selfPid = Environment.ProcessId;
+                foreach (var proc in Process.GetProcessesByName("Oflo"))
                 {
-                    // Existing instance failed to respond on its UI thread — recover cleanly so the user can always open Oflo.
-                    int selfPid = Environment.ProcessId;
-                    foreach (var proc in Process.GetProcessesByName("Oflo"))
+                    try
                     {
-                        try
+                        if (proc.Id != selfPid && !proc.HasExited)
                         {
-                            if (proc.Id != selfPid && !proc.HasExited)
-                            {
-                                proc.Kill(entireProcessTree: false);
-                                proc.WaitForExit(1500);
-                            }
+                            proc.Kill(entireProcessTree: true);
+                            proc.WaitForExit(1500);
                         }
-                        catch { }
-                        finally { proc.Dispose(); }
                     }
+                    catch { }
+                    finally { proc.Dispose(); }
+                }
 
-                    _mutex.Dispose();
-                    _mutex = new Mutex(true, "OfloSingleton", out createdNew);
-                    if (!createdNew)
-                    {
-                        try { createdNew = _mutex.WaitOne(1500); }
-                        catch (AbandonedMutexException) { createdNew = true; }
-                    }
+                _mutex.Dispose();
+                _mutex = new Mutex(true, "OfloSingleton", out createdNew);
+                if (!createdNew)
+                {
+                    try { createdNew = _mutex.WaitOne(1500); }
+                    catch (AbandonedMutexException) { createdNew = true; }
                 }
             }
 
@@ -2335,6 +2341,27 @@ public partial class App : System.Windows.Application
         if (_miniBar == null) return;
         if (_miniBar.IsVisible) _miniBar.Hide();
         else _miniBar.Show();
+    }
+
+    private static bool ExistingOfloInstanceIsResponding()
+    {
+        int selfPid = Environment.ProcessId;
+        bool sawPeer = false;
+        foreach (var proc in Process.GetProcessesByName("Oflo"))
+        {
+            try
+            {
+                if (proc.Id == selfPid || proc.HasExited) continue;
+                sawPeer = true;
+                if (!proc.Responding) return false;
+            }
+            catch
+            {
+                return false;
+            }
+            finally { proc.Dispose(); }
+        }
+        return sawPeer;
     }
 
     private void ExitApp()
