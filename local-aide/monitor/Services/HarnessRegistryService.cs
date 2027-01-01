@@ -174,6 +174,14 @@ public sealed class HarnessRegistryService
         else
         {
             result = ConnectDeclarativeHarness(doc, harness);
+            if (result.Ok && IsJstackFull(harness))
+            {
+                var hooks = InstallJstackHooks(harness);
+                if (!hooks.Ok)
+                    result = hooks;
+                else if (!string.IsNullOrWhiteSpace(hooks.Message))
+                    result = result with { Message = result.Message + " " + hooks.Message };
+            }
         }
 
         if (result.Ok)
@@ -238,6 +246,13 @@ public sealed class HarnessRegistryService
                 lastBackup = r.BackupPath;
             if (!r.Ok)
                 errors.Add(r.Message);
+        }
+
+        if (IsJstackFull(harness) && primaryResult == null)
+        {
+            var hooks = UninstallJstackHooks(harness);
+            if (!hooks.Ok)
+                errors.Add(hooks.Message);
         }
 
         if (primaryResult != null && errors.Count == 0)
@@ -1376,6 +1391,308 @@ public sealed class HarnessRegistryService
             catch { }
         }
         return null;
+    }
+
+    private const string JstackHookMarker = "--oflo-jstack-hook";
+
+    private HarnessActionResult InstallJstackHooks(HarnessDescriptor harness)
+    {
+        try
+        {
+            string fast = ResolveJstackFastExecutable();
+            string host = harness.Id;
+            switch (host)
+            {
+                case "antigravity":
+                    InstallAntigravityJstackPlugin(fast);
+                    break;
+                case "cursor":
+                    MergeHostHooks(
+                        ExpandPathTemplate("{userProfile}/.cursor/hooks.json", ""),
+                        BuildCursorJstackHooks(fast),
+                        nested: false);
+                    break;
+                case "claude":
+                    MergeHostHooks(
+                        ExpandPathTemplate("{userProfile}/.claude/settings.json", ""),
+                        BuildClaudeJstackHooks(fast),
+                        nested: true);
+                    break;
+                case "codex":
+                    MergeHostHooks(
+                        ExpandPathTemplate("{userProfile}/.codex/hooks.json", ""),
+                        BuildCodexJstackHooks(fast),
+                        nested: true);
+                    break;
+            }
+            return new HarnessActionResult(true, harness.Id, "connect", $"Installed {harness.DisplayName} J-Stack hooks.");
+        }
+        catch (Exception ex)
+        {
+            return new HarnessActionResult(false, harness.Id, "connect", $"Hook install failed for {harness.DisplayName}: {ex.Message}");
+        }
+    }
+
+    private HarnessActionResult UninstallJstackHooks(HarnessDescriptor harness)
+    {
+        try
+        {
+            switch (harness.Id)
+            {
+                case "antigravity":
+                    string pluginDir = ExpandPathTemplate("{userProfile}/.gemini/config/plugins/jstack", "");
+                    if (Directory.Exists(pluginDir))
+                        Directory.Delete(pluginDir, recursive: true);
+                    break;
+                case "cursor":
+                    StripHostHooks(ExpandPathTemplate("{userProfile}/.cursor/hooks.json", ""), nested: false);
+                    break;
+                case "claude":
+                    StripHostHooks(ExpandPathTemplate("{userProfile}/.claude/settings.json", ""), nested: true);
+                    break;
+                case "codex":
+                    StripHostHooks(ExpandPathTemplate("{userProfile}/.codex/hooks.json", ""), nested: true);
+                    break;
+            }
+            return new HarnessActionResult(true, harness.Id, "disconnect", $"Removed {harness.DisplayName} J-Stack hooks.");
+        }
+        catch (Exception ex)
+        {
+            return new HarnessActionResult(false, harness.Id, "disconnect", $"Hook uninstall failed for {harness.DisplayName}: {ex.Message}");
+        }
+    }
+
+    private string ResolveJstackFastExecutable()
+    {
+        string? explicitBin = GetEnv("JSTACK_FAST_BIN");
+        if (!string.IsNullOrWhiteSpace(explicitBin) && File.Exists(explicitBin.Trim()))
+            return explicitBin.Trim();
+
+        string home = GetEnv("USERPROFILE") ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        foreach (string candidate in new[]
+        {
+            Path.Combine(_configStore.ResolveRepoRoot(), "rust", "bin", "jstack-fast.exe"),
+            Path.Combine(AppContext.BaseDirectory, "jstack-fast.exe"),
+            Path.Combine(home, "local-aide", "bin", "jstack-fast.exe")
+        })
+        {
+            if (File.Exists(candidate))
+                return candidate;
+        }
+        return "jstack-fast.exe";
+    }
+
+    private static string QuoteCmd(string exe) => exe.Contains(' ') ? $"\"{exe}\"" : exe;
+
+    private void InstallAntigravityJstackPlugin(string fast)
+    {
+        string pluginDir = ExpandPathTemplate("{userProfile}/.gemini/config/plugins/jstack", "");
+        Directory.CreateDirectory(pluginDir);
+        string exe = QuoteCmd(fast);
+        var plugin = new JsonObject
+        {
+            ["name"] = "jstack",
+            ["displayName"] = "Oflo J-Stack",
+            ["version"] = "8.2.2",
+            ["description"] = "Oflo PreToolUse guards and graph-first hooks for Antigravity."
+        };
+        var hooks = new JsonObject
+        {
+            ["jstack"] = new JsonObject
+            {
+                ["enabled"] = true,
+                ["PreToolUse"] = new JsonArray
+                {
+                    AntigravityHookGroup("^(read_file|view_file|grep_search)$", $"{exe} hook read --host antigravity {JstackHookMarker}"),
+                    AntigravityHookGroup("^(run_command)$", $"{exe} hook command --host antigravity {JstackHookMarker}"),
+                    AntigravityHookGroup("^(write_file|edit_file|replace_file_content|multi_replace_file_content|write_to_file)$", $"{exe} hook write --host antigravity {JstackHookMarker}"),
+                    AntigravityHookGroup("^(invoke_subagent)$", $"{exe} hook swarm --host antigravity {JstackHookMarker}")
+                },
+                ["PostToolUse"] = new JsonArray
+                {
+                    AntigravityHookGroup("^(run_command|read_file|view_file|grep_search)$", $"{exe} hook post-compress --host antigravity {JstackHookMarker}")
+                }
+            }
+        };
+        WriteFileAtomic(Path.Combine(pluginDir, "plugin.json"), plugin.ToJsonString(WriteOpts) + "\n");
+        WriteFileAtomic(Path.Combine(pluginDir, "hooks.json"), hooks.ToJsonString(WriteOpts) + "\n");
+    }
+
+    private static JsonObject AntigravityHookGroup(string matcher, string command) => new()
+    {
+        ["matcher"] = matcher,
+        ["hooks"] = new JsonArray
+        {
+            new JsonObject
+            {
+                ["type"] = "command",
+                ["command"] = command,
+                ["timeout"] = 5
+            }
+        }
+    };
+
+    private Dictionary<string, JsonArray> BuildCursorJstackHooks(string fast)
+    {
+        string exe = QuoteCmd(fast);
+        return new Dictionary<string, JsonArray>
+        {
+            ["preToolUse"] = new JsonArray
+            {
+                CursorHook($"{exe} hook read --host cursor {JstackHookMarker}", "^(Read|Grep)$"),
+                CursorHook($"{exe} hook command --host cursor {JstackHookMarker}", "^(Shell)$"),
+                CursorHook($"{exe} hook write --host cursor {JstackHookMarker}", "^(Write|StrReplace|Edit)$")
+            },
+            ["postToolUse"] = new JsonArray
+            {
+                CursorHook($"{exe} hook post-compress --host cursor {JstackHookMarker}", "^(Read|Grep|Shell|Write|StrReplace|Edit)$")
+            }
+        };
+    }
+
+    private static JsonObject CursorHook(string command, string matcher) => new()
+    {
+        ["command"] = command,
+        ["matcher"] = matcher,
+        ["timeout"] = 5
+    };
+
+    private Dictionary<string, JsonArray> BuildClaudeJstackHooks(string fast)
+    {
+        string exe = QuoteCmd(fast);
+        return new Dictionary<string, JsonArray>
+        {
+            ["PreToolUse"] = new JsonArray
+            {
+                NestedHook("Read|Grep", $"{exe} hook read --host claude {JstackHookMarker}"),
+                NestedHook("Bash", $"{exe} hook command --host claude {JstackHookMarker}"),
+                NestedHook("Write|Edit|MultiEdit", $"{exe} hook write --host claude {JstackHookMarker}")
+            },
+            ["PostToolUse"] = new JsonArray
+            {
+                NestedHook("Read|Grep|Bash|Write|Edit", $"{exe} hook post-compress --host claude {JstackHookMarker}")
+            }
+        };
+    }
+
+    private Dictionary<string, JsonArray> BuildCodexJstackHooks(string fast)
+    {
+        string exe = QuoteCmd(fast);
+        return new Dictionary<string, JsonArray>
+        {
+            ["PreToolUse"] = new JsonArray
+            {
+                NestedHook("Bash", $"{exe} hook command --host codex {JstackHookMarker}")
+            }
+        };
+    }
+
+    private static JsonObject NestedHook(string matcher, string command) => new()
+    {
+        ["matcher"] = matcher,
+        ["hooks"] = new JsonArray
+        {
+            new JsonObject
+            {
+                ["type"] = "command",
+                ["command"] = command,
+                ["timeout"] = 5
+            }
+        }
+    };
+
+    private void MergeHostHooks(string path, Dictionary<string, JsonArray> additions, bool nested)
+    {
+        JsonObject root = ReadHooksObjectOrThrow(path);
+        JsonObject hooks = root["hooks"] as JsonObject ?? new JsonObject();
+        foreach (var kv in additions)
+        {
+            JsonArray current = hooks[kv.Key] as JsonArray ?? new JsonArray();
+            var kept = new JsonArray();
+            foreach (var item in current)
+            {
+                JsonNode? cleaned = StripManagedHookEntry(item, nested);
+                if (cleaned != null)
+                    kept.Add(cleaned);
+            }
+            foreach (var item in kv.Value)
+                kept.Add(item?.DeepClone());
+            hooks[kv.Key] = kept;
+        }
+        root["hooks"] = hooks;
+        if (root["version"] == null && !nested)
+            root["version"] = 1;
+        if (File.Exists(path))
+            CreateTimestampedBackup("hooks", "connect", path);
+        WriteFileAtomic(path, root.ToJsonString(WriteOpts) + "\n");
+    }
+
+    private void StripHostHooks(string path, bool nested)
+    {
+        if (!File.Exists(path)) return;
+        JsonObject root = ReadHooksObjectOrThrow(path);
+        if (root["hooks"] is not JsonObject hooks) return;
+        bool changed = false;
+        foreach (var key in hooks.Select(kv => kv.Key).ToList())
+        {
+            if (hooks[key] is not JsonArray current) continue;
+            var kept = new JsonArray();
+            foreach (var item in current)
+            {
+                JsonNode? cleaned = StripManagedHookEntry(item, nested);
+                if (cleaned == null || !JsonNode.DeepEquals(cleaned, item))
+                    changed = true;
+                if (cleaned != null)
+                    kept.Add(cleaned);
+            }
+            if (kept.Count == 0)
+                hooks.Remove(key);
+            else
+                hooks[key] = kept;
+        }
+        if (!changed) return;
+        CreateTimestampedBackup("hooks", "disconnect", path);
+        WriteFileAtomic(path, root.ToJsonString(WriteOpts) + "\n");
+    }
+
+    private static JsonObject ReadHooksObjectOrThrow(string path)
+    {
+        if (!File.Exists(path)) return new JsonObject();
+        string raw = File.ReadAllText(path, Encoding.UTF8);
+        string stripped = StripJsonCommentsAndTrailingCommas(raw);
+        if (string.IsNullOrWhiteSpace(stripped)) return new JsonObject();
+        if (JsonNode.Parse(stripped) is not JsonObject parsed)
+            throw new InvalidOperationException($"Refusing to overwrite non-object JSON at {path}.");
+        return parsed;
+    }
+
+    private static JsonNode? StripManagedHookEntry(JsonNode? item, bool nested)
+    {
+        if (item is not JsonObject obj)
+            return item?.DeepClone();
+        if (!nested)
+        {
+            string command = obj["command"]?.GetValue<string>() ?? "";
+            return command.Contains(JstackHookMarker, StringComparison.Ordinal) ? null : obj.DeepClone();
+        }
+        if (obj["hooks"] is not JsonArray inner)
+            return obj.DeepClone();
+        var keptInner = new JsonArray();
+        foreach (var entry in inner)
+        {
+            if (entry is JsonObject hook)
+            {
+                string command = hook["command"]?.GetValue<string>() ?? "";
+                if (command.Contains(JstackHookMarker, StringComparison.Ordinal))
+                    continue;
+            }
+            keptInner.Add(entry?.DeepClone());
+        }
+        if (keptInner.Count == 0)
+            return null;
+        var clone = obj.DeepClone() as JsonObject ?? new JsonObject();
+        clone["hooks"] = keptInner;
+        return clone;
     }
 
     private string ResolveNodeExecutable()

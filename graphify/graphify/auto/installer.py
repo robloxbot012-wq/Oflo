@@ -280,18 +280,31 @@ def install_auto(
     if "cursor" in targets:
         cursor_dir = home / ".cursor"
         hooks_path = cursor_dir / "hooks.json"
-        existing = read_json_resilient(hooks_path)
-        merged = _merge_cursor_hooks(existing, _build_cursor_hook_entries(real_py, script_path))
+        existing: dict[str, Any] | None
+        if hooks_path.is_file():
+            existing = read_json_resilient(hooks_path)
+            if not isinstance(existing, dict):
+                report["warnings"].append(
+                    f"refusing to modify malformed Cursor hooks at {hooks_path}"
+                )
+                existing = None
+                merged = None
+            else:
+                merged = _merge_cursor_hooks(existing, _build_cursor_hook_entries(real_py, script_path))
+        else:
+            existing = None
+            merged = _merge_cursor_hooks(None, _build_cursor_hook_entries(real_py, script_path))
         rule_mdc = _render_template("cursor_rule_auto_graphify.mdc", cli_prefix)
         skill_md = _render_template("SKILL.md", cli_prefix)
 
-        if not dry_run:
-            write_json_atomic_stdlib(hooks_path, merged)
-            write_text_atomic_stdlib(cursor_dir / "rules" / "auto-graphify.mdc", rule_mdc)
-            write_text_atomic_stdlib(cursor_dir / "skills" / "graphify" / "SKILL.md", skill_md)
+        if merged is not None:
+            if not dry_run:
+                write_json_atomic_stdlib(hooks_path, merged)
+                write_text_atomic_stdlib(cursor_dir / "rules" / "auto-graphify.mdc", rule_mdc)
+                write_text_atomic_stdlib(cursor_dir / "skills" / "graphify" / "SKILL.md", skill_md)
 
-        report["actions"].append(f"merged Cursor hooks into {hooks_path}")
-        report["actions"].append(f"wrote Cursor alwaysApply rule at {cursor_dir / 'rules' / 'auto-graphify.mdc'}")
+            report["actions"].append(f"merged Cursor hooks into {hooks_path}")
+            report["actions"].append(f"wrote Cursor alwaysApply rule at {cursor_dir / 'rules' / 'auto-graphify.mdc'}")
 
         legacy_cur = _legacy_cursor_rule(home)
         if legacy_cur.is_file():
@@ -327,17 +340,35 @@ def uninstall_auto(
     if "cursor" in targets:
         cursor_dir = home / ".cursor"
         hooks_path = cursor_dir / "hooks.json"
-        existing = read_json_resilient(hooks_path)
-        if existing is not None:
-            stripped = _strip_cursor_hooks(existing)
-            if not dry_run:
-                write_json_atomic_stdlib(hooks_path, stripped)
-            report["actions"].append(f"removed auto-graphify entries from {hooks_path}")
+        if hooks_path.is_file():
+            existing = read_json_resilient(hooks_path)
+            if not isinstance(existing, dict):
+                report["actions"].append(f"left malformed Cursor hooks untouched at {hooks_path}")
+            else:
+                stripped = _strip_cursor_hooks(existing)
+                if not dry_run:
+                    write_json_atomic_stdlib(hooks_path, stripped)
+                report["actions"].append(f"removed auto-graphify entries from {hooks_path}")
         rule_path = cursor_dir / "rules" / "auto-graphify.mdc"
         if rule_path.is_file():
             if not dry_run:
                 rule_path.unlink()
             report["actions"].append(f"removed {rule_path}")
+        skill_path = cursor_dir / "skills" / "graphify" / "SKILL.md"
+        if skill_path.is_file():
+            try:
+                skill_body = skill_path.read_text(encoding="utf-8")
+            except OSError:
+                skill_body = ""
+            if "name: auto-graphify" in skill_body or "Auto-Graphify" in skill_body:
+                if not dry_run:
+                    skill_path.unlink()
+                    skill_dir = skill_path.parent
+                    try:
+                        skill_dir.rmdir()
+                    except OSError:
+                        pass
+                report["actions"].append(f"removed {skill_path}")
         if _restore_legacy_file(_legacy_cursor_rule(home), dry_run=dry_run):
             report["actions"].append("restored archived legacy Cursor rule")
 
@@ -386,21 +417,26 @@ def auto_status(repo_root: str | Path | None = None, *, home_dir: Path | None = 
     }
 
 
-def _parse_targets(argv: list[str]) -> tuple[str, ...]:
+def _parse_targets(argv: list[str]) -> tuple[str, ...] | None:
+    raw: list[str] | None = None
     for i, tok in enumerate(argv):
         if tok == "--targets" and i + 1 < len(argv):
             raw = [t.strip().lower() for t in argv[i + 1].split(",") if t.strip()]
-            valid = tuple(t for t in raw if t in ("antigravity", "cursor"))
-            return valid or ("antigravity", "cursor")
+            break
         if tok.startswith("--targets="):
             raw = [t.strip().lower() for t in tok.split("=", 1)[1].split(",") if t.strip()]
-            valid = tuple(t for t in raw if t in ("antigravity", "cursor"))
-            return valid or ("antigravity", "cursor")
-    return ("antigravity", "cursor")
+            break
+    if raw is None:
+        return ("antigravity", "cursor")
+    valid = tuple(t for t in raw if t in ("antigravity", "cursor"))
+    return valid or None
 
 
 def cli_install_auto(argv: list[str]) -> None:
     targets = _parse_targets(argv)
+    if not targets:
+        print("[auto-graphify] error: --targets must include antigravity and/or cursor", file=sys.stderr)
+        sys.exit(1)
     cleanup = "--cleanup-legacy" in argv or "--clean-legacy" in argv
     dry_run = "--dry-run" in argv
     res = install_auto(targets=targets, cleanup_legacy=cleanup, dry_run=dry_run)
@@ -412,6 +448,9 @@ def cli_install_auto(argv: list[str]) -> None:
 
 def cli_uninstall_auto(argv: list[str]) -> None:
     targets = _parse_targets(argv)
+    if not targets:
+        print("[auto-graphify] error: --targets must include antigravity and/or cursor", file=sys.stderr)
+        sys.exit(1)
     dry_run = "--dry-run" in argv
     res = uninstall_auto(targets=targets, dry_run=dry_run)
     for act in res["actions"]:

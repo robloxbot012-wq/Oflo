@@ -911,11 +911,15 @@ def _install_hook(
                     end_idx += len(marker_end)
                     new_content = content[:start_idx] + script.rstrip() + content[end_idx:]
                     if new_content == content:
+                        hook_path.chmod(hook_path.stat().st_mode | 0o111)
                         return f"already installed at {hook_path}"
                     hook_path.write_text(new_content, encoding="utf-8", newline="\n")
+                    hook_path.chmod(hook_path.stat().st_mode | 0o111)
                     return f"updated existing {name} hook at {hook_path}"
+            hook_path.chmod(hook_path.stat().st_mode | 0o111)
             return f"already installed at {hook_path}"
         hook_path.write_text(content.rstrip() + "\n\n" + script, encoding="utf-8", newline="\n")
+        hook_path.chmod(hook_path.stat().st_mode | 0o111)
         return f"appended to existing {name} hook at {hook_path}"
     hook_path.write_text("#!/bin/sh\n" + script, encoding="utf-8", newline="\n")
     hook_path.chmod(0o755)
