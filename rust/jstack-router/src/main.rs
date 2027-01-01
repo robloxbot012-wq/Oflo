@@ -1219,7 +1219,11 @@ fn build_upstream_client() -> reqwest::Client {
 }
 
 fn is_retryable_upstream_error(err: &reqwest::Error) -> bool {
-    err.is_connect() || err.is_request()
+    err.is_connect() || err.is_timeout() || err.is_request()
+}
+
+fn engine_upstream_base(state: &AppState) -> String {
+    oflo_core::engine::format_upstream_http_base(&state.engine_host, state.engine_port)
 }
 
 pub(crate) async fn send_upstream_with_retry<F>(
@@ -1297,7 +1301,7 @@ async fn fetch_upstream_model_ids(state: &AppState) -> Vec<String> {
 }
 
 async fn fetch_engine_json(state: &AppState, path: &str, timeout_ms: u64) -> Result<Value, String> {
-    let url = format!("http://{}:{}{}", state.engine_host, state.engine_port, path);
+    let url = format!("{}{}", engine_upstream_base(state), path);
     let res = state
         .client
         .get(&url)
@@ -2632,7 +2636,7 @@ async fn handle_fallback(State(state): State<Arc<AppState>>, req: Request) -> Re
         return json_response(StatusCode::NOT_FOUND, json!({ "error": "not found" }));
     }
 
-    let url = format!("http://{}:{}{}", state.engine_host, state.engine_port, path_and_query);
+    let url = format!("{}{}", engine_upstream_base(&state), path_and_query);
     let req_method = reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(reqwest::Method::GET);
     let mut forward_headers: Vec<(String, String)> = Vec::new();
     for (k, v) in req.headers() {
@@ -2732,10 +2736,12 @@ async fn main() {
     let (cfg, config_dir) = load_config();
     let oflo_store = OfloConfigStore::new(OfloConfigStore::default_state_dir(), None);
     let live_oflo_cfg = oflo_store.load();
-    let engine_host = env::var("LOCAL_AIDE_ENGINE_HOST")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| cfg.engine_host.clone());
+    let engine_host = oflo_core::engine::connect_host_for_upstream(
+        &env::var("LOCAL_AIDE_ENGINE_HOST")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| cfg.engine_host.clone()),
+    );
     let engine_port: u16 = env::var("LOCAL_AIDE_ENGINE_PORT")
         .ok()
         .and_then(|s| s.parse().ok())

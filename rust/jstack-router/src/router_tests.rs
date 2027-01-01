@@ -2576,6 +2576,18 @@ fn router_bind_host_promotes_loopback_to_0_0_0_0_in_host_and_cluster_server_mode
     );
 }
 
+#[test]
+fn engine_connect_host_never_uses_wildcard_bind_address() {
+    assert_eq!(
+        oflo_core::engine::connect_host_for_upstream("0.0.0.0"),
+        "127.0.0.1"
+    );
+    assert_eq!(
+        oflo_core::engine::format_upstream_http_base("0.0.0.0", 11436),
+        "http://127.0.0.1:11436"
+    );
+}
+
 #[tokio::test]
 async fn router_routes_all_inference_and_catalog_endpoints_for_ollama_and_multishard_gguf_in_clustered_mode() {
     use axum::routing::{get, post};
