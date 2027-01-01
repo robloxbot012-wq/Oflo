@@ -42,8 +42,15 @@ scripts/benchmark_kimi*.json
 scripts/benchmark_kimi*.py
 paper/
 
-# macOS Finder metadata
+# OS junk (Finder, Explorer, editor swap files)
 .DS_Store
+Thumbs.db
+[Tt][Hh][Uu][Mm][Bb][Ss].[Dd][Bb]
+Desktop.ini
+[Dd][Ee][Ss][Kk][Tt][Oo][Pp].[Ii][Nn][Ii]
+*.swp
+*.swo
+*.swn
 
 # MSBuild restore/build output: editors with C# tooling restore the fixture
 # .csproj files on open

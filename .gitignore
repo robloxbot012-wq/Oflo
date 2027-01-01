@@ -64,6 +64,12 @@ node_modules/
 # OS & editor noise
 .DS_Store
 Thumbs.db
+[Tt][Hh][Uu][Mm][Bb][Ss].[Dd][Bb]
+Desktop.ini
+[Dd][Ee][Ss][Kk][Tt][Oo][Pp].[Ii][Nn][Ii]
+*.swp
+*.swo
+*.swn
 *.tmp
 *.bak
 .vs/

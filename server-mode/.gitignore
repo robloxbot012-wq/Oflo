@@ -7,3 +7,13 @@ benchmarks/
 *.tmp
 disabled-startup-backup.json
 run-ram-optimizer.cmd
+
+# OS junk (Finder, Explorer, editor swap files)
+.DS_Store
+Thumbs.db
+[Tt][Hh][Uu][Mm][Bb][Ss].[Dd][Bb]
+Desktop.ini
+[Dd][Ee][Ss][Kk][Tt][Oo][Pp].[Ii][Nn][Ii]
+*.swp
+*.swo
+*.swn
