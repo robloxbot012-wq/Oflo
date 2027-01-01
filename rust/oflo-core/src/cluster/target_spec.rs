@@ -14,7 +14,7 @@
 use crate::cluster::models::{
     ClusterTransportMode, DEFAULT_CLUSTER_DAEMON_PORT, DEFAULT_RPC_GUARD_PORT,
 };
-use crate::config::OfloConfigStore;
+use crate::config::{parse_oflo_config_tolerant, OfloConfigStore};
 use crate::dpapi;
 use crate::lan_discovery::{LanDiscoveryService, DISCOVERY_PORT};
 use crate::lan_policy;
@@ -536,8 +536,8 @@ fn split_host_port(authority: &str) -> Result<(&str, Option<u16>), String> {
 }
 
 fn load_oflo_config_file(path: &Path) -> Option<OfloConfig> {
-    let raw = fs::read_to_string(path).ok()?;
-    serde_json::from_str::<OfloConfig>(raw.trim_start_matches('\u{feff}')).ok()
+    let raw = fs::read(path).ok()?;
+    parse_oflo_config_tolerant(&raw)
 }
 
 #[cfg(test)]
@@ -732,5 +732,25 @@ mod tests {
             "http://172.16.0.42:11438/oflo/node/status"
         );
         assert_eq!(spec.peers[0].rpc_addr(), "172.16.0.42:50052");
+    }
+
+    #[test]
+    fn oflo_config_override_uses_tolerant_parser_for_csharp_model_dirs() {
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("custom-oflo-config.json");
+        fs::write(
+            &cfg_path,
+            r#"{
+              "schemaVersion": 2,
+              "role": "Cluster",
+              "ggufModelDirs": ["C:\\ClusterModels"],
+              "slots": { "mode": "Auto", "strataSummary": "unexpected-string" }
+            }"#,
+        )
+        .unwrap();
+
+        let loaded = load_oflo_config_file(&cfg_path).expect("tolerant override parse");
+        assert_eq!(loaded.role, crate::models::OfloRole::Cluster);
+        assert_eq!(loaded.model_dirs, vec!["C:\\ClusterModels".to_string()]);
     }
 }

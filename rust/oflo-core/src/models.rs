@@ -791,7 +791,11 @@ pub struct OfloConfig {
     pub strata_mode: crate::strata::StrataMode,
     #[serde(default)]
     pub cluster: crate::cluster::models::ClusterConfig,
-    #[serde(default, deserialize_with = "de_string_or_vec_default")]
+    #[serde(
+        default,
+        alias = "ggufModelDirs",
+        deserialize_with = "de_string_or_vec_default"
+    )]
     pub model_dirs: Vec<String>,
     #[serde(default)]
     pub ollama_models_dir: String,

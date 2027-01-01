@@ -1624,7 +1624,7 @@ pub fn parse_oflo_config_tolerant(raw_bytes: &[u8]) -> Option<OfloConfig> {
     if let Some(v) = map.get("cluster").and_then(|v| serde_json::from_value(v.clone()).ok()) {
         cfg.cluster = v;
     }
-    if let Some(v) = map.get("modelDirs") {
+    if let Some(v) = map.get("modelDirs").or_else(|| map.get("ggufModelDirs")) {
         match v {
             Value::Array(arr) => {
                 cfg.model_dirs = arr
@@ -2476,5 +2476,36 @@ mod cluster_config_tests {
         // Primary on disk must now be valid JSON (not left corrupt!)
         let disk_raw = fs::read_to_string(store.config_path()).unwrap();
         assert!(serde_json::from_str::<serde_json::Value>(&disk_raw).is_ok());
+    }
+
+    #[test]
+    fn csharp_gguf_model_dirs_alias_loads_into_model_dirs() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let cfg_path = state_dir.join("oflo-config.json");
+        fs::write(
+            &cfg_path,
+            r#"{
+              "schemaVersion": 2,
+              "role": "Host",
+              "ggufModelDirs": ["D:\\Models\\Gguf", "E:\\ExtraModels"]
+            }"#,
+        )
+        .unwrap();
+
+        let store = OfloConfigStore::new(&state_dir, None);
+        let loaded = store.load();
+        assert_eq!(loaded.role, OfloRole::Host);
+        assert_eq!(
+            loaded.model_dirs,
+            vec!["D:\\Models\\Gguf".to_string(), "E:\\ExtraModels".to_string()]
+        );
+
+        let tolerant = parse_oflo_config_tolerant(
+            br#"{ "role": "Host", "ggufModelDirs": "D:\\SoloModels", "slots": { "mode": "Nope" } }"#,
+        )
+        .expect("tolerant parser should accept ggufModelDirs");
+        assert_eq!(tolerant.model_dirs, vec!["D:\\SoloModels".to_string()]);
     }
 }

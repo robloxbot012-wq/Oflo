@@ -449,7 +449,7 @@ function Get-KernelLiveCheck {
     }
 
     $hasLockPriv = Test-CurrentTokenPrivilege -PrivilegeName 'SeLockMemoryPrivilege'
-    $disableHyper = ($null -ne $Config -and $Config.Contains('disableHypervisorLaunch') -and [bool]$Config['disableHypervisorLaunch'])
+    $disableHyper = ($null -ne $Config -and $Config.Contains('disableHypervisorLaunch') -and (ConvertTo-ConfigBool $Config['disableHypervisorLaunch']))
 
     return [ordered]@{
         vbsStatus                    = $vbsStatus
@@ -544,6 +544,22 @@ function Write-AtomicJson {
     }
 }
 
+function ConvertTo-ConfigBool {
+    param($Value)
+    if ($null -eq $Value) { return $false }
+    if ($Value -is [bool]) { return [bool]$Value }
+    if ($Value -is [byte] -or $Value -is [int16] -or $Value -is [int] -or $Value -is [long] -or $Value -is [decimal] -or $Value -is [double] -or $Value -is [single]) {
+        return ([double]$Value -ne 0)
+    }
+    $text = ([string]$Value).Trim()
+    if ([string]::IsNullOrWhiteSpace($text)) { return $false }
+    switch -Regex ($text.ToLowerInvariant()) {
+        '^(1|true|yes|on)$' { return $true }
+        '^(0|false|no|off)$' { return $false }
+        default { return $false }
+    }
+}
+
 function Read-JsonHashtable {
     param([Parameter(Mandatory = $true)][string]$Path)
     $bakPath = "$Path.bak"
@@ -551,6 +567,7 @@ function Read-JsonHashtable {
         $primaryFailed = $false
         try {
             $raw = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
+            if ($null -ne $raw) { $raw = $raw.TrimStart([char]0xFEFF) }
             if (-not [string]::IsNullOrWhiteSpace($raw)) {
                 $obj = $raw | ConvertFrom-Json
                 if ($null -ne $obj) {
@@ -591,6 +608,7 @@ function Read-JsonHashtable {
     if (Test-Path -LiteralPath $bakPath) {
         try {
             $bakRaw = [System.IO.File]::ReadAllText($bakPath, [System.Text.Encoding]::UTF8)
+            if ($null -ne $bakRaw) { $bakRaw = $bakRaw.TrimStart([char]0xFEFF) }
             if (-not [string]::IsNullOrWhiteSpace($bakRaw)) {
                 $bakObj = $bakRaw | ConvertFrom-Json
                 if ($null -ne $bakObj) {
@@ -940,7 +958,7 @@ function Import-ServerModeConfig {
 
         foreach ($boolKey in @('allowThisHost', 'closeBrowsersInSafe', 'closeBrowsersInDedicatedAI', 'clusterApplianceEnabled', 'disableHypervisorLaunch', 'includeWslShutdown')) {
             if ($user.Contains($boolKey) -and $null -ne $user[$boolKey]) {
-                $cfg[$boolKey] = [bool]$user[$boolKey]
+                $cfg[$boolKey] = ConvertTo-ConfigBool $user[$boolKey]
             }
         }
         if ($user.Contains('allowedHostnames') -and $null -ne $user['allowedHostnames']) {
@@ -1074,7 +1092,7 @@ function Test-ServerModeHostAllowed {
     )
     if ($ForceHost) { return $true }
     if ($env:SERVER_MODE_ALLOW_HOST -eq '1') { return $true }
-    if ($Config.Contains('allowThisHost') -and [bool]$Config['allowThisHost']) { return $true }
+    if ($Config.Contains('allowThisHost') -and (ConvertTo-ConfigBool $Config['allowThisHost'])) { return $true }
     if (-not $SkipOfloRoleCheck -and (Test-OfloHostRole -OfloConfigPath $OfloConfigPath)) { return $true }
     $cn = if ($ComputerName) { $ComputerName.Trim() } else { '' }
     if ($cn -and $Config.Contains('allowedHostnames') -and $null -ne $Config['allowedHostnames']) {
@@ -2167,6 +2185,7 @@ Export-ModuleMember -Function @(
     'Test-ServerModeHostAllowed',
     'Get-ServerModeDefaultPaths',
     'ConvertTo-HashtableDeep',
+    'ConvertTo-ConfigBool',
     'Ensure-ServerModeNativeApi',
     'Get-PhysicalMemorySnapshot',
     'Test-CurrentTokenPrivilege',
