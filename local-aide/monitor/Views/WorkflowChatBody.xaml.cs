@@ -26,6 +26,8 @@ public partial class WorkflowChatBody : UserControl
     private bool _hasExplicitClusterGpus;
     private OfloConfigStore? _promptConfigStore;
     private OfloPromptDiagnostic? _lastPromptError;
+    private bool _lastEngineAvailable = true;
+    private string _lastEngineError = "";
 
     public event Action? OpenTrainingScheduleRequested;
 
@@ -36,11 +38,7 @@ public partial class WorkflowChatBody : UserControl
         ClusterPromptControl.PromptErrorChanged += diag =>
         {
             _lastPromptError = diag;
-            if (diag != null)
-            {
-                EngineWarningBanner.Visibility = Visibility.Visible;
-                EngineWarningText.Text = diag.FormatSingleLine();
-            }
+            RefreshEngineWarningBanner(_lastEngineAvailable, _lastEngineError);
         };
         ClusterPromptControl.LiveThroughputObserved += tps =>
         {
@@ -152,12 +150,14 @@ public partial class WorkflowChatBody : UserControl
         return string.Join("  |  ", messages);
     }
 
-    public void Render(WorkflowChatSnapshot snap, bool engineAvailable, string engineError)
+    private void RefreshEngineWarningBanner(bool engineAvailable, string engineError)
     {
+        _lastEngineAvailable = engineAvailable;
+        _lastEngineError = engineError ?? "";
         var connHealth = App.Instance?.StatsPoller?.LatestConnectionHealth;
         string bannerMsg = FormatInferenceBannerMessage(
             engineAvailable,
-            engineError,
+            _lastEngineError,
             connHealth,
             ClusterPromptControl?.ResolvedEndpoint,
             _lastPromptError ?? ClusterPromptControl?.LastPromptError);
@@ -170,7 +170,13 @@ public partial class WorkflowChatBody : UserControl
         else
         {
             EngineWarningBanner.Visibility = Visibility.Collapsed;
+            EngineWarningText.Text = "";
         }
+    }
+
+    public void Render(WorkflowChatSnapshot snap, bool engineAvailable, string engineError)
+    {
+        RefreshEngineWarningBanner(engineAvailable, engineError);
 
         SupervisorRail.Render(snap.Supervisor);
         if (snap.GpuNodes.Count > 0 && !_hasExplicitClusterGpus)

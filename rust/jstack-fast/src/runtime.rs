@@ -954,9 +954,13 @@ fn cache_record_to_status(
     if !rec.gpu_online {
         return None;
     }
-    let locked = rec.locked || local_training_lock.is_some();
+    let live_locked = local_training_lock.is_some();
+    if rec.locked != live_locked || rec.circuit_open != local_circuit_open {
+        return None;
+    }
+    let locked = live_locked;
     let lock_reason = local_training_lock.or_else(|| rec.lock_reason.clone());
-    let circuit_open = rec.circuit_open || local_circuit_open;
+    let circuit_open = local_circuit_open;
     let free_slots = if locked { 0 } else { rec.free_slots };
     Some(RouterStatusFast {
         router: "cache".into(),
@@ -1157,7 +1161,12 @@ pub fn fetch_router_status_fast_in(state_dir: &Path) -> Option<RouterStatusFast>
     let now_ms = now_unix_ms();
     if !bypass_cache {
         if let Some(rec) = read_router_health_cache(state_dir, now_ms) {
-            return cache_record_to_status(&rec, local_training_lock, local_circuit_open);
+            if !rec.gpu_online {
+                return None;
+            }
+            if let Some(cached) = cache_record_to_status(&rec, local_training_lock.clone(), local_circuit_open) {
+                return Some(cached);
+            }
         }
     }
 

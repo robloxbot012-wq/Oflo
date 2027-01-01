@@ -2777,4 +2777,50 @@ mod tests {
         assert_eq!(fs::read_to_string(&outside_file).unwrap(), "SAFE_OUTSIDE");
         srv.abort();
     }
+
+    #[test]
+    fn router_health_cache_does_not_keep_stale_training_or_circuit_flags() {
+        use crate::cli::{probe_or_load_runtime_health, RouterHealthCacheFile};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let store = OfloConfigStore::new(&state_dir, None);
+        store.save(OfloConfig::default(), false).unwrap();
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let stale_cache = RouterHealthCacheFile {
+            checked_at_ms: now_ms,
+            gpu_online: true,
+            backend_ready: true,
+            training_active: true,
+            circuit_open: true,
+            free_slots: 0,
+            live_slot_ctx_cap: Some(32_768),
+            endpoint: "http://127.0.0.1:11434".into(),
+        };
+        fs::write(
+            state_dir.join("router-health-cache.json"),
+            serde_json::to_string_pretty(&stale_cache).unwrap(),
+        )
+        .unwrap();
+
+        let (health, source) = probe_or_load_runtime_health(&store);
+        assert!(
+            !health.training_active,
+            "ended training must not stay active from cache: {source}"
+        );
+        assert!(
+            !health.circuit_open,
+            "closed circuit must not stay open from cache: {source}"
+        );
+        assert!(
+            !source.starts_with("cache:"),
+            "disagreeing live lock/circuit must bypass cache, got {source}"
+        );
+    }
 }
