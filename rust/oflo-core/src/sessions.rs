@@ -81,6 +81,7 @@ pub struct ScanSnapshot {
 struct CachedFileScan {
     mtime_ns: u128,
     size: u64,
+    pricing_generation: u64,
     sessions: Vec<ChatSession>,
     records: Vec<UsageRecord>,
 }
@@ -1164,11 +1165,15 @@ impl SessionUsageScanner {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let size = meta.len();
+        let pricing_generation = self.pricing.cache_generation();
 
         {
             let guard = self.file_cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(cached) = guard.get(path) {
-                if cached.mtime_ns == mtime_ns && cached.size == size {
+                if cached.mtime_ns == mtime_ns
+                    && cached.size == size
+                    && cached.pricing_generation == pricing_generation
+                {
                     sessions.extend(cached.sessions.iter().cloned());
                     records.extend(cached.records.iter().cloned());
                     return;
@@ -1186,6 +1191,7 @@ impl SessionUsageScanner {
                 CachedFileScan {
                     mtime_ns,
                     size,
+                    pricing_generation,
                     sessions: s,
                     records: r,
                 },
@@ -2652,6 +2658,56 @@ mod antigravity_filter_tests {
         assert_eq!(
             extract_pbtxt_title(r#"title:"Monitor RGB" archived:true"#).as_deref(),
             Some("Monitor RGB")
+        );
+    }
+
+    #[test]
+    fn session_scan_cache_invalidates_when_pricing_generation_changes() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let claude_proj = home.join(".claude").join("projects").join("jstack");
+        fs::create_dir_all(&claude_proj).unwrap();
+        fs::write(
+            claude_proj.join("s1.jsonl"),
+            r#"{"sessionId":"cc-1","cwd":"C:\\repo\\JStack","timestamp":"2026-12-22T10:30:00Z","message":{"model":"claude-opus-4-6","usage":{"input_tokens":10000,"cache_read_input_tokens":0,"output_tokens":2000}}}"#,
+        )
+        .unwrap();
+
+        let pricing = Arc::new(ModelPricingService::new(&state_dir));
+        let scanner = SessionUsageScanner::new(&state_dir, Arc::clone(&pricing), None)
+            .with_env_overrides(EnvPathOverrides::isolated(tmp.path()));
+        let first = scanner.scan_once();
+        let first_cost = first
+            .usage_records
+            .iter()
+            .find(|r| r.harness_id == "claude")
+            .map(|r| r.estimated_cost_usd)
+            .expect("claude usage record");
+
+        crate::pricing::write_pricing_override(
+            &state_dir,
+            "claude-opus-4-6",
+            crate::models::ModelRate {
+                input_per_1m_usd: 1000.0,
+                output_per_1m_usd: 1000.0,
+                cache_read_per_1m_usd: 1000.0,
+            },
+        )
+        .unwrap();
+        pricing.reload_disk_caches();
+
+        let second = scanner.scan_once();
+        let second_cost = second
+            .usage_records
+            .iter()
+            .find(|r| r.harness_id == "claude")
+            .map(|r| r.estimated_cost_usd)
+            .expect("claude usage record after pricing reload");
+        assert!(
+            (second_cost - first_cost).abs() > 0.01,
+            "unchanged transcript files must be re-priced after a catalog reload; first={first_cost} second={second_cost}"
         );
     }
 }

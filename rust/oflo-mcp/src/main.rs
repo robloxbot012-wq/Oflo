@@ -2777,4 +2777,25 @@ mod tests {
         assert_eq!(fs::read_to_string(&outside_file).unwrap(), "SAFE_OUTSIDE");
         srv.abort();
     }
+
+    #[test]
+    fn router_health_cache_rejects_future_checked_at() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let store = OfloConfigStore::new(&state_dir, None);
+        let future_ms = chrono::Utc::now().timestamp_millis() + 60_000;
+        fs::write(
+            state_dir.join("router-health-cache.json"),
+            format!(
+                r#"{{"checkedAtMs":{future_ms},"gpuOnline":true,"backendReady":true,"freeSlots":3,"circuitOpen":false,"trainingActive":false,"endpoint":"http://127.0.0.1:9"}}"#
+            ),
+        )
+        .unwrap();
+        let (_health, src) = crate::cli::probe_or_load_runtime_health(&store);
+        assert!(
+            !src.starts_with("cache:"),
+            "future-dated router-health-cache.json must not be treated as fresh, got {src}"
+        );
+    }
 }

@@ -154,6 +154,24 @@ fn lru_response_cache_evicts_by_count_and_tracks_hits_misses() {
     let body2 = json!({ "model": "qwen4", "temperature": 0.0, "messages": [{ "role": "user", "content": "hello world" }] });
     let k_a2 = build_cache_key("ollama_chat", &hdrs, &body2, "digest_v1", false).unwrap();
     assert_eq!(k_a, k_a2, "whitespace-normalized prompts must share cache key");
+
+    // Explicit X-Aide-Cache-Key must still bind the request body. Otherwise two
+    // different prompts (or max_tokens) that reuse the same header collide.
+    let mut explicit = HeaderMap::new();
+    explicit.insert("x-aide-cache-key", "shared-client-key".parse().unwrap());
+    let body_short = json!({ "model": "qwen4", "temperature": 0.0, "max_tokens": 128, "messages": [{ "role": "user", "content": "hello world" }] });
+    let body_long = json!({ "model": "qwen4", "temperature": 0.0, "max_tokens": 4096, "messages": [{ "role": "user", "content": "hello world" }] });
+    let body_other = json!({ "model": "qwen4", "temperature": 0.0, "max_tokens": 128, "messages": [{ "role": "user", "content": "different prompt" }] });
+    let k_short = build_cache_key("openai_chat", &explicit, &body_short, "digest_v1", true).unwrap();
+    let k_long = build_cache_key("openai_chat", &explicit, &body_long, "digest_v1", true).unwrap();
+    let k_other = build_cache_key("openai_chat", &explicit, &body_other, "digest_v1", true).unwrap();
+    assert_ne!(k_short, k_long, "explicit cache key must include max_tokens");
+    assert_ne!(k_short, k_other, "explicit cache key must include prompt body");
+    let body_hot = json!({ "model": "qwen4", "temperature": 0.9, "max_tokens": 128, "messages": [{ "role": "user", "content": "hello world" }] });
+    assert!(
+        build_cache_key("openai_chat", &explicit, &body_hot, "digest_v1", true).is_none(),
+        "non-deterministic temperatures must not be cached even with an explicit key"
+    );
 }
 
 #[tokio::test]

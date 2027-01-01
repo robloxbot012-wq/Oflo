@@ -2546,6 +2546,7 @@ impl WorkerAgent {
     }
 
     fn list_all_cached_model_digests(&self) -> Vec<String> {
+        let _ = self.model_cache.prune_missing_entries();
         let mut digests = self.model_cache.list_cached_digests();
         let mut known_dirs: HashSet<PathBuf> = digests
             .iter()

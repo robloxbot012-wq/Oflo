@@ -284,12 +284,23 @@ pub fn resolve_state_dir() -> PathBuf {
         .clone()
 }
 
+fn oflo_config_file_sig(state_dir: &Path) -> (Option<SystemTime>, u64) {
+    match fs::metadata(state_dir.join("oflo-config.json")) {
+        Ok(meta) => (meta.modified().ok(), meta.len()),
+        Err(_) => (None, 0),
+    }
+}
+
 fn load_oflo_config_for_state_cached(state_dir: &Path) -> Option<OfloConfig> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<OfloConfig>>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, ((Option<SystemTime>, u64), Option<OfloConfig>)>>> =
+        OnceLock::new();
     let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let sig = oflo_config_file_sig(state_dir);
     if let Ok(guard) = map.lock() {
-        if let Some(cached) = guard.get(state_dir) {
-            return cached.clone();
+        if let Some((cached_sig, cached)) = guard.get(state_dir) {
+            if *cached_sig == sig {
+                return cached.clone();
+            }
         }
     }
     let loaded = if state_dir.join("oflo-config.json").is_file() {
@@ -298,7 +309,7 @@ fn load_oflo_config_for_state_cached(state_dir: &Path) -> Option<OfloConfig> {
         None
     };
     if let Ok(mut guard) = map.lock() {
-        guard.insert(state_dir.to_path_buf(), loaded.clone());
+        guard.insert(state_dir.to_path_buf(), (sig, loaded.clone()));
     }
     loaded
 }
@@ -1925,6 +1936,34 @@ mod tests {
         assert_eq!(v_host.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_bool), Some(true));
         let _ = handle.join();
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn oflo_config_cache_reloads_when_file_changes() {
+        let tmp = env::temp_dir().join(format!("jstack-fast-cfgcache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let cfg_path = tmp.join("oflo-config.json");
+        fs::write(
+            &cfg_path,
+            r#"{ "schemaVersion": 2, "routing": { "mode": "low" } }"#,
+        )
+        .unwrap();
+        let first = load_routing_config(&tmp);
+        assert_eq!(first.mode, oflo_core::RoutingMode::Low);
+
+        fs::write(
+            &cfg_path,
+            r#"{ "schemaVersion": 2, "routing": { "mode": "aggressive" } }"#,
+        )
+        .unwrap();
+        let second = load_routing_config(&tmp);
+        assert_eq!(
+            second.mode,
+            oflo_core::RoutingMode::Aggressive,
+            "cached oflo-config.json must reload after the file changes"
+        );
         let _ = fs::remove_dir_all(&tmp);
     }
 }

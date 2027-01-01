@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
 pub const LITELLM_PRICES_URL: &str =
@@ -55,6 +56,7 @@ pub struct ModelPricingService {
     baseline_models: FxHashMap<String, BaselineEntry>,
     baseline_family_tiers: FxHashMap<String, ModelRate>,
     litellm_url: String,
+    cache_generation: AtomicU64,
 }
 
 impl ModelPricingService {
@@ -79,6 +81,7 @@ impl ModelPricingService {
             baseline_models,
             baseline_family_tiers,
             litellm_url: LITELLM_PRICES_URL.to_string(),
+            cache_generation: AtomicU64::new(1),
         };
         svc.reload_disk_caches();
         svc
@@ -97,21 +100,49 @@ impl ModelPricingService {
         self.state_dir.join("pricing-litellm-cache.json")
     }
 
+    /// Monotonic generation bumped whenever override or LiteLLM cache contents change.
+    /// Session scanners key priced usage records on this so a catalog refresh cannot
+    /// keep serving USD amounts computed from a previous rate table.
+    pub fn cache_generation(&self) -> u64 {
+        self.cache_generation.load(Ordering::Acquire)
+    }
+
+    fn bump_cache_generation(&self) {
+        self.cache_generation.fetch_add(1, Ordering::AcqRel);
+    }
+
     pub fn reload_disk_caches(&self) {
-        if let Ok(raw) = fs::read_to_string(self.overrides_path()) {
-            if let Ok(parsed) = parse_override_map(&raw) {
+        match fs::read_to_string(self.overrides_path()) {
+            Ok(raw) => {
+                if let Ok(parsed) = parse_override_map(&raw) {
+                    if let Ok(mut guard) = self.overrides.write() {
+                        *guard = parsed;
+                    }
+                }
+            }
+            Err(_) => {
                 if let Ok(mut guard) = self.overrides.write() {
-                    *guard = parsed;
+                    guard.clear();
                 }
             }
         }
-        if let Ok(raw) = fs::read_to_string(self.litellm_cache_path()) {
-            if let Ok(env) = serde_json::from_str::<LiteLlmCacheEnvelope>(raw.trim_start_matches('\u{feff}')) {
+        match fs::read_to_string(self.litellm_cache_path()) {
+            Ok(raw) => {
+                if let Ok(env) =
+                    serde_json::from_str::<LiteLlmCacheEnvelope>(raw.trim_start_matches('\u{feff}'))
+                {
+                    if let Ok(mut guard) = self.litellm_cache.write() {
+                        *guard = env;
+                    }
+                }
+            }
+            Err(_) => {
                 if let Ok(mut guard) = self.litellm_cache.write() {
-                    *guard = env;
+                    *guard = LiteLlmCacheEnvelope::default();
                 }
             }
         }
+        self.bump_cache_generation();
     }
 
     /// Loads LiteLLM JSON directly into the in-memory + on-disk cache (also used by refresh & tests).
@@ -129,6 +160,7 @@ impl ModelPricingService {
         if let Ok(serialized) = serde_json::to_string(&env) {
             let _ = write_atomic(&self.litellm_cache_path(), &serialized);
         }
+        self.bump_cache_generation();
         Ok(count)
     }
 
