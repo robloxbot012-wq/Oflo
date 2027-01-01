@@ -4,7 +4,8 @@
     "openaiBaseUrlTemplate": "http://{hostIp}:{routerPort}/v1",
     "apiKeyPlaceholder": "oflo-local",
     "mcpServerName": "local-aide",
-    "mcpBinaryName": "oflo-mcp.exe"
+    "mcpBinaryName": "oflo-mcp.exe",
+    "mcpScriptRelPath": "local-aide/scripts/local-aide-mcp.mjs"
   },
   "harnesses": [
     {
