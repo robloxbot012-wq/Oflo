@@ -957,7 +957,7 @@ pub async fn run_train_cli(args: &[String]) -> i32 {
 mod tests {
     use super::*;
     use crate::llm_client::{resolve_lan_endpoints, validate_lan_host, LlmRequest};
-    use crate::mcp::{read_next_message, run_mcp_loop, write_message, Framing};
+    use crate::mcp::{handle_jsonrpc_request, read_next_message, run_mcp_loop, write_message, Framing};
     use crate::switch_engine::{build_switch_plan, parse_switch_engine_args};
     use crate::zero_llm::{apply_text_patches, is_sensitive_write_path, TextPatch};
     use axum::{extract::State, routing::post, Json, Router};
@@ -1076,6 +1076,7 @@ mod tests {
         let r1 = responses.iter().find(|(_, v)| v["id"] == 1).unwrap();
         assert_eq!(r1.0, Framing::Newline);
         assert_eq!(r1.1["result"]["serverInfo"]["name"], "oflo-mcp");
+        assert_eq!(r1.1["result"]["protocolVersion"], "2024-11-05");
 
         let r2 = responses.iter().find(|(_, v)| v["id"] == 2).unwrap();
         assert_eq!(r2.0, Framing::Newline);
@@ -1087,6 +1088,76 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("multiply_values"));
+    }
+
+    #[tokio::test]
+    async fn mcp_initialize_echoes_client_protocol_and_tools_call_accepts_string_arguments() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let work_dir = tmp.path().join("repo");
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::write(work_dir.join("conn.rs"), "pub fn connection_probe() {}\n").unwrap();
+
+        let store = Arc::new(OfloConfigStore::new(&state_dir, None));
+        let pricing = Arc::new(ModelPricingService::new(&state_dir));
+        let telemetry = Arc::new(TelemetryEmitter::new(Arc::clone(&store), pricing));
+        let llm = Arc::new(LocalLlmClient::new(Arc::clone(&store), Arc::clone(&telemetry)));
+        let dispatcher = Arc::new(ToolDispatcher::new(store, telemetry, llm));
+
+        let init = handle_jsonrpc_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "clientInfo": { "name": "antigravity" }
+                }
+            }),
+            &dispatcher,
+        )
+        .await
+        .unwrap();
+        assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
+        assert_eq!(init["result"]["capabilities"]["tools"]["listChanged"], false);
+
+        let args_json = json!({
+            "mode": "search",
+            "dir": work_dir.to_string_lossy(),
+            "pattern": "connection_probe"
+        })
+        .to_string();
+        let call = handle_jsonrpc_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "local_analyze",
+                    "arguments": args_json
+                }
+            }),
+            &dispatcher,
+        )
+        .await
+        .unwrap();
+        let text = call["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            text.contains("connection_probe"),
+            "string arguments should be parsed as a JSON object: {text}"
+        );
+        assert_ne!(call["result"]["isError"], true);
+
+        let cancelled = handle_jsonrpc_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": { "requestId": 2 }
+            }),
+            &dispatcher,
+        )
+        .await;
+        assert!(cancelled.is_none());
     }
 
     #[tokio::test]

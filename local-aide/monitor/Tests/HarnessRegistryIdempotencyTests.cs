@@ -285,6 +285,36 @@ public class HarnessRegistryIdempotencyTests : IDisposable
         Assert.Contains("Tailscale", res.Message, StringComparison.OrdinalIgnoreCase);
     }
 
+    [Fact]
+    public async Task AntigravityConnect_WritesOfficialGeminiConfigMcpJson()
+    {
+        Directory.CreateDirectory(Path.Combine(_userProfile, ".gemini", "antigravity"));
+        Directory.CreateDirectory(Path.Combine(_userProfile, ".gemini", "config"));
+
+        var svc = CreateService();
+        svc.ProcessRunnerOverride = null;
+        var res = await svc.ConnectHarnessAsync("antigravity");
+        Assert.True(res.Ok, res.Message);
+
+        string official = Path.Combine(_userProfile, ".gemini", "config", "mcp_config.json");
+        string legacy = Path.Combine(_userProfile, ".gemini", "antigravity", "mcp_config.json");
+        Assert.True(File.Exists(official), "must write ~/.gemini/config/mcp_config.json");
+        Assert.True(File.Exists(legacy), "must also write legacy antigravity mcp_config.json");
+
+        var parsed = JsonNode.Parse(File.ReadAllText(official)) as JsonObject;
+        Assert.NotNull(parsed?["mcpServers"]?["local-aide"]?["command"]);
+        Assert.Equal(180, parsed!["mcpServers"]!["local-aide"]!["timeoutSeconds"]!.GetValue<int>());
+        Assert.True(parsed["mcpServers"]!["local-aide"]!["tools"]!["local_analyze"]!["eager"]!.GetValue<bool>());
+
+        var scanned = svc.ScanHarnesses().First(h => h.Id == "antigravity");
+        Assert.Contains(Path.Combine(".gemini", "config", "mcp_config.json"), scanned.ResolvedConfigPath);
+
+        var disc = await svc.DisconnectHarnessAsync("antigravity");
+        Assert.True(disc.Ok, disc.Message);
+        var after = JsonNode.Parse(File.ReadAllText(official)) as JsonObject;
+        Assert.Null(after?["mcpServers"]?["local-aide"]);
+    }
+
     private static string LocateRepoRoot()
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);
