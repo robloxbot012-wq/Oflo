@@ -429,6 +429,7 @@ public sealed class OfloConfigStore
             string raw = ReadTextSharedWithRetry(_configPath).TrimStart('\uFEFF');
             if (!TryParsePartialConfigObject(raw, out var partial)) return false;
 
+            partial = CoerceModelDirsFromRaw(partial, raw);
             var sanitized = Sanitize(partial);
             try
             {
@@ -514,7 +515,7 @@ public sealed class OfloConfigStore
             Training = ReadField(obj, "training", d.Training),
             Routing = ReadField(obj, "routing", d.Routing),
             OllamaModelsDir = ReadField(obj, "ollamaModelsDir", d.OllamaModelsDir),
-            GgufModelDirs = ReadField(obj, "ggufModelDirs", d.GgufModelDirs),
+            GgufModelDirs = ReadModelDirsField(obj, d.GgufModelDirs),
             TrainingDir = ReadField(obj, "trainingDir", d.TrainingDir),
             ConnectedHarnesses = ReadField(obj, "connectedHarnesses", d.ConnectedHarnesses),
             OptedOutHarnesses = ReadField(obj, "optedOutHarnesses", d.OptedOutHarnesses),
@@ -549,13 +550,26 @@ public sealed class OfloConfigStore
                 return false;
             }
 
-            var recovered = JsonSerializer.Deserialize<OfloConfig>(bakRaw, JsonOpts);
+            OfloConfig? recovered = null;
+            try
+            {
+                recovered = JsonSerializer.Deserialize<OfloConfig>(bakRaw, JsonOpts);
+            }
+            catch (JsonException)
+            {
+                recovered = null;
+            }
             if (recovered == null)
             {
-                Trace.WriteLine($"[OfloConfigStore] Backup config '{bakPath}' deserialized to null; cannot recover ({reason}).");
-                return false;
+                if (!TryParsePartialConfigObject(bakRaw, out var partialBak))
+                {
+                    Trace.WriteLine($"[OfloConfigStore] Backup config '{bakPath}' deserialized to null; cannot recover ({reason}).");
+                    return false;
+                }
+                recovered = partialBak;
             }
 
+            recovered = CoerceModelDirsFromRaw(recovered, bakRaw);
             var sanitized = Sanitize(recovered);
             if (restorePrimary)
             {
@@ -629,6 +643,7 @@ public sealed class OfloConfigStore
                 var loaded = JsonSerializer.Deserialize<OfloConfig>(raw, JsonOpts);
                 if (loaded != null)
                 {
+                    loaded = CoerceModelDirsFromRaw(loaded, raw);
                     var sanitized = Sanitize(loaded);
                     _cachedConfig = sanitized;
                     _cachedConfigMtimeUtc = fi.LastWriteTimeUtc;
@@ -1222,7 +1237,9 @@ public sealed class OfloConfigStore
         try
         {
             if (!File.Exists(_configPath)) return null;
-            return JsonSerializer.Deserialize<OfloConfig>(ReadTextSharedWithRetry(_configPath).TrimStart('\uFEFF'), JsonOpts);
+            string raw = ReadTextSharedWithRetry(_configPath).TrimStart('\uFEFF');
+            var loaded = JsonSerializer.Deserialize<OfloConfig>(raw, JsonOpts);
+            return loaded == null ? null : CoerceModelDirsFromRaw(loaded, raw);
         }
         catch { return null; }
     }
@@ -1392,8 +1409,62 @@ public sealed class OfloConfigStore
                 Datasets = training.Datasets ?? new List<DatasetPackSelection>(),
                 AutoPackRationale = training.AutoPackRationale ?? ""
             },
-            Routing = cleanRouting
+            Routing = cleanRouting,
+            GgufModelDirs = (cfg.GgufModelDirs ?? new List<string>())
+                .Where(d => !string.IsNullOrWhiteSpace(d))
+                .Select(d => d.Trim())
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList()
         };
+    }
+
+    private static List<string> ReadModelDirsField(JsonObject src, List<string> fallback)
+    {
+        foreach (string key in new[] { "modelDirs", "ggufModelDirs" })
+        {
+            var parsed = ReadStringListField(src, key);
+            if (parsed.Count > 0) return parsed;
+        }
+        return fallback ?? new List<string>();
+    }
+
+    private static List<string> ReadStringListField(JsonObject src, string name)
+    {
+        var outList = new List<string>();
+        try
+        {
+            if (!src.TryGetPropertyValue(name, out var node) || node == null)
+                return outList;
+            if (node is JsonArray arr)
+            {
+                foreach (var item in arr)
+                {
+                    string? s = item?.GetValue<string>()?.Trim();
+                    if (!string.IsNullOrWhiteSpace(s)) outList.Add(s);
+                }
+                return outList;
+            }
+            if (node is JsonValue jv && jv.TryGetValue<string>(out var single) && !string.IsNullOrWhiteSpace(single))
+                outList.Add(single.Trim());
+        }
+        catch { }
+        return outList;
+    }
+
+    private static OfloConfig CoerceModelDirsFromRaw(OfloConfig cfg, string raw)
+    {
+        var current = cfg.GgufModelDirs ?? new List<string>();
+        if (current.Count > 0) return cfg with { GgufModelDirs = current };
+        try
+        {
+            if (JsonNode.Parse(raw) is JsonObject obj)
+            {
+                var coerced = ReadModelDirsField(obj, current);
+                return cfg with { GgufModelDirs = coerced };
+            }
+        }
+        catch { }
+        return cfg with { GgufModelDirs = current };
     }
 
     /// <summary>

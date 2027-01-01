@@ -300,6 +300,17 @@ try {
 
     $explicitAllowCfg = Import-ServerModeConfig -ConfigPath $dryCfgPath
     Assert-True -Condition (Test-ServerModeHostAllowed -ComputerName 'ANY-SINGLE-PC' -Config $explicitAllowCfg -OfloConfigPath $ofloStandaloneCfg) -Message 'server-mode.json allowThisHost:true authorizes Server Mode cleanly'
+    Assert-True -Condition (-not (ConvertTo-ConfigBool 'false')) -Message 'ConvertTo-ConfigBool treats string false as false'
+    Assert-True -Condition (ConvertTo-ConfigBool 'true') -Message 'ConvertTo-ConfigBool treats string true as true'
+    $falseAllowPath = Join-Path $tmpState 'server-mode-false-string.json'
+    Write-AtomicJson -Path $falseAllowPath -Object ([ordered]@{ allowThisHost = 'false' })
+    $falseAllowCfg = Import-ServerModeConfig -ConfigPath $falseAllowPath
+    Assert-True -Condition (-not [bool]$falseAllowCfg['allowThisHost']) -Message 'Import-ServerModeConfig parses allowThisHost string false as false'
+    Assert-True -Condition (-not (Test-ServerModeHostAllowed -ComputerName 'ANY-SINGLE-PC' -Config $falseAllowCfg -OfloConfigPath $ofloStandaloneCfg)) -Message 'allowThisHost string false does not authorize Server Mode'
+    $bomCfgPath = Join-Path $tmpState 'oflo-host-bom.json'
+    $bomBytes = [byte[]](0xEF, 0xBB, 0xBF) + [System.Text.Encoding]::UTF8.GetBytes('{"role":"Host"}')
+    [System.IO.File]::WriteAllBytes($bomCfgPath, $bomBytes)
+    Assert-True -Condition (Test-ServerModeHostAllowed -ComputerName 'ANY-GPU-BOX' -Config $cfg -OfloConfigPath $bomCfgPath) -Message 'UTF-8 BOM oflo-config.json still authorizes Host role'
     Assert-True -Condition (Test-ServerModeHostAllowed -ComputerName 'ANY-WORKSTATION' -Config $cfg -ForceHost -OfloConfigPath $ofloClientCfg) -Message 'Host safety guard honors explicit -ForceHost opt-in'
 
     # Metrics delta & nvidia-smi VRAM parser

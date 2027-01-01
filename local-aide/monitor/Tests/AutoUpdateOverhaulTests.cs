@@ -590,6 +590,44 @@ public sealed class AutoUpdateOverhaulTests
     }
 
     [Fact]
+    public void OfloConfigStore_Load_AcceptsRustModelDirsAndLegacyGgufModelDirs()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), $"oflo-model-dirs-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string cfgPath = Path.Combine(dir, "oflo-config.json");
+            File.WriteAllText(cfgPath, @"{
+              ""schemaVersion"": 2,
+              ""role"": ""Host"",
+              ""modelDirs"": [ ""D:\\RustModels"", ""E:\\SharedGguf"" ]
+            }");
+
+            var rustStore = new OfloConfigStore(dir);
+            var rustLoaded = rustStore.Load();
+            Assert.Equal(new[] { @"D:\RustModels", @"E:\SharedGguf" }, rustLoaded.GgufModelDirs);
+
+            File.WriteAllText(cfgPath, @"{
+              ""schemaVersion"": 2,
+              ""role"": ""Host"",
+              ""ggufModelDirs"": [ ""D:\\LegacyCSharpModels"" ]
+            }");
+            var legacyStore = new OfloConfigStore(dir);
+            var legacyLoaded = legacyStore.Load();
+            Assert.Equal(new[] { @"D:\LegacyCSharpModels" }, legacyLoaded.GgufModelDirs);
+
+            legacyStore.Save(legacyLoaded, projectCompatFiles: false);
+            string saved = File.ReadAllText(cfgPath);
+            Assert.Contains("\"modelDirs\"", saved);
+            Assert.DoesNotContain("\"ggufModelDirs\"", saved);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
+    [Fact]
     public void StrataPlanSummary_DeserializesCanonicalRustTelemetryFields()
     {
         string rustJson = @"{

@@ -220,7 +220,7 @@ public sealed record OfloConfig
     [JsonPropertyName("training")] public TrainingSelectionConfig Training { get; init; } = TrainingSelectionConfig.Default;
     [JsonPropertyName("routing")] public RoutingPolicyConfig Routing { get; set; } = new();
     [JsonPropertyName("ollamaModelsDir")] public string OllamaModelsDir { get; init; } = "";
-    [JsonPropertyName("ggufModelDirs")] public List<string> GgufModelDirs { get; init; } = new();
+    [JsonPropertyName("modelDirs")] public List<string> GgufModelDirs { get; init; } = new();
     [JsonPropertyName("trainingDir")] public string TrainingDir { get; init; } = "";
     [JsonPropertyName("connectedHarnesses")] public List<string> ConnectedHarnesses { get; init; } = new();
     [JsonPropertyName("optedOutHarnesses")] public List<string> OptedOutHarnesses { get; init; } = new();

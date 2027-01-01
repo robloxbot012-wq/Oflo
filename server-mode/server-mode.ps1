@@ -46,7 +46,7 @@ if (-not $StateDir) {
     }
 }
 $cfg = Import-ServerModeConfig -ConfigPath $ConfigPath -ScriptRoot $scriptRoot
-$isClusterAppliance = [bool]($ClusterAppliance -or ($cfg.Contains('clusterApplianceEnabled') -and [bool]$cfg['clusterApplianceEnabled']))
+$isClusterAppliance = [bool]($ClusterAppliance -or ($cfg.Contains('clusterApplianceEnabled') -and (ConvertTo-ConfigBool $cfg['clusterApplianceEnabled'])))
 if ($Action -eq 'Apply' -and $isClusterAppliance -and [string]::IsNullOrWhiteSpace($Level) -and [string]::IsNullOrWhiteSpace($Profile)) {
     $Level = 'Aggressive'
     $Profile = 'DedicatedAI'
