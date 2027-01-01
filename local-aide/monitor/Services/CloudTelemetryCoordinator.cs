@@ -71,10 +71,10 @@ public sealed class CloudTelemetryCoordinator : IDisposable
             try
             {
                 await RefreshAsync(ct);
-                int intervalSec = Math.Max(15, _settingsStore.LoadSettings().CloudRefreshIntervalSeconds);
-                using var timer = new PeriodicTimer(TimeSpan.FromSeconds(intervalSec));
-                while (await timer.WaitForNextTickAsync(ct))
+                while (!ct.IsCancellationRequested)
                 {
+                    int intervalSec = Math.Max(15, _settingsStore.LoadSettings().CloudRefreshIntervalSeconds);
+                    await Task.Delay(TimeSpan.FromSeconds(intervalSec), ct).ConfigureAwait(false);
                     await RefreshAsync(ct);
                 }
             }

@@ -83,7 +83,7 @@ public sealed class OfloConfigStore
             _stream = stream;
         }
 
-        public static CrossProcessFileLock? TryAcquire(string lockPath, int timeoutMs = 600)
+        public static CrossProcessFileLock? TryAcquire(string lockPath, int timeoutMs = 3000)
         {
             try
             {
@@ -690,7 +690,8 @@ public sealed class OfloConfigStore
         bool changed;
         lock (_gate)
         {
-            using var _xproc = CrossProcessFileLock.TryAcquire(_configLockPath);
+            using var xproc = CrossProcessFileLock.TryAcquire(_configLockPath)
+                ?? throw new IOException($"Timed out acquiring config lock '{_configLockPath}'.");
             var prevRaw = File.Exists(_configPath) ? LoadUnsafe() : null;
             var prev = prevRaw != null ? Sanitize(prevRaw, null) : null;
 
@@ -909,6 +910,7 @@ public sealed class OfloConfigStore
                 fs.Write(bytes, 0, bytes.Length);
                 fs.Flush(flushToDisk: true);
             }
+            Exception? lastMoveError = null;
             for (int attempt = 0; attempt < 4; attempt++)
             {
                 try
@@ -916,11 +918,18 @@ public sealed class OfloConfigStore
                     File.Move(tmp, targetPath, overwrite: true);
                     return;
                 }
-                catch (IOException) when (attempt < 3)
+                catch (IOException ex) when (attempt < 3)
                 {
+                    lastMoveError = ex;
+                    Thread.Sleep(25 * (attempt + 1));
+                }
+                catch (UnauthorizedAccessException ex) when (attempt < 3)
+                {
+                    lastMoveError = ex;
                     Thread.Sleep(25 * (attempt + 1));
                 }
             }
+            throw new IOException($"Failed to atomically replace '{targetPath}'.", lastMoveError);
         }
         finally
         {

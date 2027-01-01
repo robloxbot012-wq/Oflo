@@ -9,13 +9,15 @@ using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 using LocalAideMonitor.Models;
+using LocalAideMonitor.Services;
 
 namespace LocalAideMonitor.Services.Collectors;
 
 public sealed class GitHubCollector : IDisposable
 {
     private readonly string _cachePath;
-    private readonly TimeSpan _refreshInterval;
+    private readonly int _refreshSeconds;
+    private readonly SettingsStore? _settingsStore;
     private readonly GitHubAuthService? _authService;
     private readonly object _gate = new();
     private CancellationTokenSource? _cts;
@@ -23,12 +25,19 @@ public sealed class GitHubCollector : IDisposable
 
     public event Action<GitHubSnapshot>? SnapshotUpdated;
 
-    public GitHubCollector(string stateDir, int refreshSeconds = 600, GitHubAuthService? authService = null)
+    public GitHubCollector(string stateDir, int refreshSeconds = 600, GitHubAuthService? authService = null, SettingsStore? settingsStore = null)
     {
         _cachePath = Path.Combine(stateDir, "github-cache.json");
-        _refreshInterval = TimeSpan.FromSeconds(Math.Max(60, refreshSeconds));
+        _refreshSeconds = Math.Max(60, refreshSeconds);
+        _settingsStore = settingsStore;
         _authService = authService;
         _latest = LoadCache() ?? GitHubSnapshot.Empty;
+    }
+
+    private int ResolveRefreshSeconds()
+    {
+        int configured = _settingsStore?.LoadSettings().GitHubRefreshIntervalSeconds ?? _refreshSeconds;
+        return Math.Max(60, configured);
     }
 
     public GitHubAuthService? AuthService => _authService;
@@ -46,9 +55,9 @@ public sealed class GitHubCollector : IDisposable
         _ = Task.Run(async () =>
         {
             await RefreshAsync(ct);
-            using var timer = new PeriodicTimer(_refreshInterval);
-            while (await timer.WaitForNextTickAsync(ct))
+            while (!ct.IsCancellationRequested)
             {
+                await Task.Delay(TimeSpan.FromSeconds(ResolveRefreshSeconds()), ct).ConfigureAwait(false);
                 await RefreshAsync(ct);
             }
         }, ct);

@@ -113,7 +113,7 @@ public partial class SettingsSheet : UserControl
             ThemeManager.Instance.SetUserPreference(_selectedThemePref);
             if (_settingsStore != null)
             {
-                _working = _working with { ThemePreference = _selectedThemePref };
+                _working = _settingsStore.LoadSettings() with { ThemePreference = _selectedThemePref };
                 _settingsStore.SaveSettings(_working);
                 SettingsSaved?.Invoke(_working);
             }
@@ -230,7 +230,7 @@ public partial class SettingsSheet : UserControl
         ThemeManager.Instance.SetReduceTransparency(reduced);
         if (_settingsStore != null)
         {
-            _working = _working with { ReduceTransparency = reduced };
+            _working = _settingsStore.LoadSettings() with { ReduceTransparency = reduced };
             _settingsStore.SaveSettings(_working);
             SettingsSaved?.Invoke(_working);
         }
@@ -326,13 +326,13 @@ public partial class SettingsSheet : UserControl
         string key = (tabName ?? "").Trim().ToLowerInvariant();
         string resolved = key switch
         {
-            "general" or "preferences" => "general",
-            "models & slots" or "models" or "slots" or "engine" or "models-slots" or "models_slots" or "2" => "models",
-            "network" or "network & cluster" or "connect" or "lan" or "pairing" or "cluster" or "lan-cluster" or "lan_cluster" or "mesh" or "0" => "network",
-            "harnesses" or "harness" or "mcp" or "1" => "harnesses",
-            "training-server" or "training & server" or "training" or "schedule" or "train" or "window" or "3" => "training",
-            "server" or "server-mode" or "server_mode" or "server mode" or "4" => "server",
-            "quick-test" or "quick_test" or "quick test" or "quicktest" or "test" or "5" => "quick-test",
+            "general" or "preferences" or "0" => "general",
+            "models & slots" or "models" or "slots" or "engine" or "models-slots" or "models_slots" or "1" => "models",
+            "network" or "network & cluster" or "connect" or "lan" or "pairing" or "cluster" or "lan-cluster" or "lan_cluster" or "mesh" or "2" => "network",
+            "harnesses" or "harness" or "mcp" or "3" => "harnesses",
+            "training-server" or "training & server" or "training" or "schedule" or "train" or "window" or "4" => "training",
+            "server" or "server-mode" or "server_mode" or "server mode" or "5" => "server",
+            "quick-test" or "quick_test" or "quick test" or "quicktest" or "test" or "6" => "quick-test",
             _ => "general"
         };
         ApplyTabKey(resolved, immediate: false);
@@ -385,20 +385,7 @@ public partial class SettingsSheet : UserControl
         if (_ofloConfigStore != null)
         {
             var ofloCfg = _ofloConfigStore.Load();
-            var dirs = new List<string>();
-            if (ofloCfg.GgufModelDirs != null)
-            {
-                foreach (var d in ofloCfg.GgufModelDirs)
-                {
-                    if (!string.IsNullOrWhiteSpace(d)) dirs.Add(d.Trim());
-                }
-            }
-            if (!string.IsNullOrWhiteSpace(ofloCfg.OllamaModelsDir)
-                && !dirs.Contains(ofloCfg.OllamaModelsDir.Trim(), StringComparer.OrdinalIgnoreCase))
-            {
-                dirs.Add(ofloCfg.OllamaModelsDir.Trim());
-            }
-            GgufModelDirsList.Text = string.Join(Environment.NewLine, dirs);
+            GgufModelDirsList.Text = string.Join(Environment.NewLine, BuildGgufModelDirDisplayList(ofloCfg));
             TrainingDirBox.Text = ofloCfg.TrainingDir ?? "";
         }
 
@@ -892,11 +879,48 @@ public partial class SettingsSheet : UserControl
         FeedbackText.Text = "Rebuilding cloud cache in background...";
     }
 
+    internal static List<string> ParseGgufModelDirLines(string? text)
+        => (text ?? "")
+            .Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
+            .Select(s => s.Trim())
+            .Where(s => !string.IsNullOrWhiteSpace(s))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+    internal static List<string> BuildGgufModelDirDisplayList(OfloConfig cfg)
+    {
+        var dirs = new List<string>();
+        if (cfg.GgufModelDirs != null)
+        {
+            foreach (var d in cfg.GgufModelDirs)
+            {
+                if (!string.IsNullOrWhiteSpace(d)) dirs.Add(d.Trim());
+            }
+        }
+        if (!string.IsNullOrWhiteSpace(cfg.OllamaModelsDir)
+            && !dirs.Contains(cfg.OllamaModelsDir.Trim(), StringComparer.OrdinalIgnoreCase))
+        {
+            dirs.Add(cfg.OllamaModelsDir.Trim());
+        }
+        return dirs;
+    }
+
+    internal static string ResolveOllamaModelsDirAfterGgufEdit(OfloConfig current, IReadOnlyList<string> nextDisplayDirs)
+    {
+        string currentOllama = (current.OllamaModelsDir ?? "").Trim();
+        if (string.IsNullOrWhiteSpace(currentOllama))
+            return "";
+        if (nextDisplayDirs.Any(d => string.Equals(d, currentOllama, StringComparison.OrdinalIgnoreCase)))
+            return currentOllama;
+        return "";
+    }
+
     private AppSettings BuildDraftSettingsFromInputs()
     {
         int.TryParse(CloudIntervalBox.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out int cInt);
         int.TryParse(GhIntervalBox.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out int gInt);
-        return _working with
+        var baseline = _settingsStore?.LoadSettings() ?? _working;
+        return baseline with
         {
             ThemePreference = _selectedThemePref,
             ReduceTransparency = ReduceTransparencyBox.IsChecked == true,
@@ -927,24 +951,26 @@ public partial class SettingsSheet : UserControl
 
             if (_ofloConfigStore != null)
             {
-                var nextGgufDirs = (GgufModelDirsList.Text ?? "")
-                    .Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
-                    .Select(s => s.Trim())
-                    .Where(s => !string.IsNullOrWhiteSpace(s))
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .ToList();
+                var nextGgufDirs = ParseGgufModelDirLines(GgufModelDirsList.Text);
                 string nextTrainDir = (TrainingDirBox.Text ?? "").Trim();
                 var curOflo = _ofloConfigStore.Load();
-                var curDirs = curOflo.GgufModelDirs ?? new List<string>();
-                bool dirsChanged = curDirs.Count != nextGgufDirs.Count
-                    || !curDirs.SequenceEqual(nextGgufDirs, StringComparer.OrdinalIgnoreCase);
+                var curDisplayDirs = BuildGgufModelDirDisplayList(curOflo);
+                bool dirsChanged = curDisplayDirs.Count != nextGgufDirs.Count
+                    || !curDisplayDirs.SequenceEqual(nextGgufDirs, StringComparer.OrdinalIgnoreCase);
                 if (dirsChanged
                     || !string.Equals(curOflo.TrainingDir ?? "", nextTrainDir, StringComparison.Ordinal))
                 {
+                    string nextOllamaDir = ResolveOllamaModelsDirAfterGgufEdit(curOflo, nextGgufDirs);
+                    var nextStoredGgufDirs = nextGgufDirs
+                        .Where(d => string.IsNullOrWhiteSpace(nextOllamaDir)
+                            || !string.Equals(d, nextOllamaDir, StringComparison.OrdinalIgnoreCase)
+                            || (curOflo.GgufModelDirs ?? new List<string>()).Any(existing =>
+                                string.Equals(existing, d, StringComparison.OrdinalIgnoreCase)))
+                        .ToList();
                     var savedOflo = _ofloConfigStore.Save(curOflo with
                     {
-                        GgufModelDirs = nextGgufDirs,
-                        OllamaModelsDir = nextGgufDirs.Count > 0 ? nextGgufDirs[0] : "",
+                        GgufModelDirs = nextStoredGgufDirs,
+                        OllamaModelsDir = nextOllamaDir,
                         TrainingDir = nextTrainDir
                     });
                     OfloConfigChanged?.Invoke(savedOflo);
@@ -969,7 +995,7 @@ public partial class SettingsSheet : UserControl
                 || _working.ReduceTransparency != _originalReduceTransparency
                 || _working.SettingsAdvancedMode != _originalAdvancedMode))
         {
-            _working = _working with
+            _working = _settingsStore.LoadSettings() with
             {
                 ThemePreference = _originalThemePref,
                 ReduceTransparency = _originalReduceTransparency,

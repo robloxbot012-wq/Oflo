@@ -312,7 +312,7 @@ public partial class App : System.Windows.Application
             _settingsStore,
             collectors: CloudTelemetryCoordinator.CreateDefaultCollectors(_settingsStore, _ofloStore, _pricingService),
             ofloConfigStore: _ofloStore);
-        _githubCollector = new GitHubCollector(stateDir, settings.GitHubRefreshIntervalSeconds, _githubAuth);
+        _githubCollector = new GitHubCollector(stateDir, settings.GitHubRefreshIntervalSeconds, _githubAuth, _settingsStore);
         _workflowCoord = new JStackWorkflowCoordinator(_poller, _settingsStore, ofloConfigStore: _ofloStore);
         _poller.ForceRefreshRequested += () =>
         {

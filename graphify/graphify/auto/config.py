@@ -234,10 +234,33 @@ def write_json_atomic_stdlib(path: Path, payload: dict[str, Any], *, compact: bo
     write_text_atomic_stdlib(path, text + "\n")
 
 
+def _as_bool(value: Any, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value != 0
+    if isinstance(value, str):
+        key = value.strip().lower()
+        if key in ("1", "true", "yes", "on"):
+            return True
+        if key in ("0", "false", "no", "off", ""):
+            return False
+    return default
+
+
+def _as_int(value: Any, default: int) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def load_auto_config() -> AutoConfig:
     env_toggle = os.environ.get("GRAPHIFY_AUTO", "").strip().lower()
     raw = read_json_resilient(auto_config_path()) or {}
-    enabled = bool(raw.get("enabled", True))
+    enabled = _as_bool(raw.get("enabled", True), True)
     if env_toggle in ("0", "false", "off", "no"):
         enabled = False
     disabled_roots_raw = raw.get("disabled_roots") or raw.get("exclude_roots") or []
@@ -251,24 +274,24 @@ def load_auto_config() -> AutoConfig:
     allow_roots = tuple(
         normalize_for_compare(p) for p in allow_roots_raw if isinstance(p, str) and p.strip()
     )
-    seed_budget = int(raw.get("seed_token_budget", 1400))
-    seed_hard_cap = int(raw.get("seed_token_hard_cap", 1500))
+    seed_budget = _as_int(raw.get("seed_token_budget", 1400), 1400)
+    seed_hard_cap = _as_int(raw.get("seed_token_hard_cap", 1500), 1500)
     if seed_budget > seed_hard_cap:
         seed_budget = seed_hard_cap
     return AutoConfig(
         enabled=enabled,
-        max_auto_code_files=max(100, int(raw.get("max_auto_code_files", raw.get("max_code_files", DEFAULT_MAX_AUTO_CODE_FILES)))),
-        session_wait_ms=max(0, int(raw.get("session_wait_ms", 2500))),
-        turn_wait_ms=max(0, int(raw.get("turn_wait_ms", 600))),
+        max_auto_code_files=max(100, _as_int(raw.get("max_auto_code_files", raw.get("max_code_files", DEFAULT_MAX_AUTO_CODE_FILES)), DEFAULT_MAX_AUTO_CODE_FILES)),
+        session_wait_ms=max(0, _as_int(raw.get("session_wait_ms", 2500), 2500)),
+        turn_wait_ms=max(0, _as_int(raw.get("turn_wait_ms", 600), 600)),
         seed_token_budget=max(300, seed_budget),
         seed_token_hard_cap=max(400, seed_hard_cap),
-        delta_token_budget=max(100, min(300, int(raw.get("delta_token_budget", 300)))),
-        ring_capacity=max(8, min(64, int(raw.get("ring_capacity", 32)))),
+        delta_token_budget=max(100, min(300, _as_int(raw.get("delta_token_budget", 300), 300))),
+        ring_capacity=max(8, min(64, _as_int(raw.get("ring_capacity", 32), 32))),
         disabled_roots=disabled_roots,
         allow_roots=allow_roots,
-        cursor_prompt_context_injection=bool(raw.get("cursor_prompt_context_injection", False)),
-        enforce_graph_first_guard=bool(raw.get("enforce_graph_first_guard", True)),
-        free_untargeted_reads_per_turn=max(0, int(raw.get("free_untargeted_reads_per_turn", DEFAULT_FREE_UNTARGETED_READS))),
+        cursor_prompt_context_injection=_as_bool(raw.get("cursor_prompt_context_injection", False), False),
+        enforce_graph_first_guard=_as_bool(raw.get("enforce_graph_first_guard", True), True),
+        free_untargeted_reads_per_turn=max(0, _as_int(raw.get("free_untargeted_reads_per_turn", DEFAULT_FREE_UNTARGETED_READS), DEFAULT_FREE_UNTARGETED_READS)),
     )
 
 
