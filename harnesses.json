@@ -26,6 +26,13 @@
       "cloudUsageProvider": "google",
       "configTargets": [
         {
+          "path": "{userProfile}/.gemini/config/mcp_config.json",
+          "format": "json",
+          "pointer": "/mcpServers",
+          "entryKey": "local-aide",
+          "entryShape": "standard-stdio"
+        },
+        {
           "path": "{userProfile}/.gemini/antigravity/mcp_config.json",
           "format": "json",
           "pointer": "/mcpServers",

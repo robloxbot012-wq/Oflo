@@ -217,7 +217,8 @@ impl HarnessRegistryService {
             };
         };
 
-        let Some(target) = harness.primary_config_target() else {
+        let targets = harness.all_config_targets();
+        if targets.is_empty() {
             return HarnessActionResult {
                 ok: false,
                 harness_id: harness.id.clone(),
@@ -227,19 +228,29 @@ impl HarnessRegistryService {
             };
         };
 
-        let status = self.evaluate_harness_status(harness);
-        let config_path = PathBuf::from(&status.resolved_config_path);
-        let res = match target.format.to_ascii_lowercase().as_str() {
-            "toml" => self.connect_toml_harness(&doc, harness, target, &config_path),
-            "yaml" | "yml" => self.connect_yaml_harness(&doc, harness, target, &config_path),
-            _ => self.connect_json_harness(&doc, harness, target, &config_path),
+        let detected_dir = self.detected_dir_for(harness);
+        let mut last = HarnessActionResult {
+            ok: true,
+            harness_id: harness.id.clone(),
+            action: "connect".to_string(),
+            message: format!("{} already connected (up to date).", harness.display_name),
+            backup_path: None,
         };
-
-        if res.ok {
-            let updated = self.scan_harnesses();
-            self.sync_connected_harnesses_to_config(&updated);
+        for target in targets {
+            let config_path = PathBuf::from(self.env_paths.expand_template(&target.path, &detected_dir));
+            last = match target.format.to_ascii_lowercase().as_str() {
+                "toml" => self.connect_toml_harness(&doc, harness, target, &config_path),
+                "yaml" | "yml" => self.connect_yaml_harness(&doc, harness, target, &config_path),
+                _ => self.connect_json_harness(&doc, harness, target, &config_path),
+            };
+            if !last.ok {
+                return last;
+            }
         }
-        res
+
+        let updated = self.scan_harnesses();
+        self.sync_connected_harnesses_to_config(&updated);
+        last
     }
 
     pub fn disconnect_harness(&self, harness_id: &str) -> HarnessActionResult {
@@ -254,7 +265,8 @@ impl HarnessRegistryService {
             };
         };
 
-        let Some(target) = harness.primary_config_target() else {
+        let targets = harness.all_config_targets();
+        if targets.is_empty() {
             return HarnessActionResult {
                 ok: false,
                 harness_id: harness.id.clone(),
@@ -264,19 +276,29 @@ impl HarnessRegistryService {
             };
         };
 
-        let status = self.evaluate_harness_status(harness);
-        let config_path = PathBuf::from(&status.resolved_config_path);
-        let res = match target.format.to_ascii_lowercase().as_str() {
-            "toml" => self.disconnect_toml_harness(harness, target, &config_path),
-            "yaml" | "yml" => self.disconnect_yaml_harness(harness, target, &config_path),
-            _ => self.disconnect_json_harness(harness, target, &config_path),
+        let detected_dir = self.detected_dir_for(harness);
+        let mut last = HarnessActionResult {
+            ok: true,
+            harness_id: harness.id.clone(),
+            action: "disconnect".to_string(),
+            message: format!("{} is already disconnected.", harness.display_name),
+            backup_path: None,
         };
-
-        if res.ok {
-            let updated = self.scan_harnesses();
-            self.sync_connected_harnesses_to_config(&updated);
+        for target in targets {
+            let config_path = PathBuf::from(self.env_paths.expand_template(&target.path, &detected_dir));
+            last = match target.format.to_ascii_lowercase().as_str() {
+                "toml" => self.disconnect_toml_harness(harness, target, &config_path),
+                "yaml" | "yml" => self.disconnect_yaml_harness(harness, target, &config_path),
+                _ => self.disconnect_json_harness(harness, target, &config_path),
+            };
+            if !last.ok {
+                return last;
+            }
         }
-        res
+
+        let updated = self.scan_harnesses();
+        self.sync_connected_harnesses_to_config(&updated);
+        last
     }
 
     pub fn verify_harness(&self, harness_id: &str) -> HarnessActionResult {
@@ -499,7 +521,12 @@ impl HarnessRegistryService {
         }
     }
 
-    fn evaluate_harness_status(&self, h: &HarnessDescriptor) -> HarnessStatus {
+    fn detected_dir_for(&self, h: &HarnessDescriptor) -> String {
+        let (_, _, detected_dir) = self.detect_harness_install(h);
+        detected_dir
+    }
+
+    fn detect_harness_install(&self, h: &HarnessDescriptor) -> (bool, String, String) {
         let mut detected_path = String::new();
         let mut installed = false;
 
@@ -534,15 +561,21 @@ impl HarnessRegistryService {
         } else {
             fallback_dir
         };
+        (installed, detected_path, target_detected_dir)
+    }
+
+    fn evaluate_harness_status(&self, h: &HarnessDescriptor) -> HarnessStatus {
+        let (installed, detected_path, target_detected_dir) = self.detect_harness_install(h);
 
         let resolved_config_path = h
             .primary_config_target()
             .map(|t| self.env_paths.expand_template(&t.path, &target_detected_dir))
             .unwrap_or_default();
 
-        let connected = h
-            .primary_config_target()
-            .is_some_and(|t| check_target_connected(t, Path::new(&resolved_config_path)));
+        let connected = h.all_config_targets().iter().any(|t| {
+            let path = self.env_paths.expand_template(&t.path, &target_detected_dir);
+            check_target_connected(t, Path::new(&path))
+        });
 
         let status_note = if connected && installed {
             match h.connect_mode.as_str() {
@@ -591,9 +624,25 @@ impl HarnessRegistryService {
     }
 
     fn resolve_mcp_command(&self, doc: &HarnessRegistryDocument) -> (String, Vec<String>) {
+        // Pure native Rust `oflo-mcp` (zero Node.js script fallback).
+        // harnesses.json ships `oflo-mcp.exe`; also accept the extensionless name on Unix.
         let bin_name = native_mcp_binary_name(&doc.universal.mcp_binary_name);
         let mut names = vec![bin_name.clone()];
-        if !cfg!(windows) && bin_name != "oflo-mcp.exe" {
+        let declared = doc.universal.mcp_binary_name.trim();
+        if !declared.is_empty() && !names.iter().any(|n| n == declared) {
+            names.push(declared.to_string());
+        }
+        if bin_name.ends_with(".exe") {
+            let stem = bin_name.trim_end_matches(".exe").to_string();
+            if !names.iter().any(|n| n == &stem) {
+                names.push(stem);
+            }
+        } else if cfg!(windows) {
+            let with_exe = format!("{bin_name}.exe");
+            if !names.iter().any(|n| n == &with_exe) {
+                names.push(with_exe);
+            }
+        } else if !names.iter().any(|n| n == "oflo-mcp.exe") {
             names.push("oflo-mcp.exe".to_string());
         }
         if let Ok(exe) = std::env::current_exe() {
@@ -713,7 +762,7 @@ impl HarnessRegistryService {
         };
 
         let container = ensure_object_at_pointer(&mut root, &target.pointer);
-        let entry = build_mcp_json_entry(
+        let mut entry = build_mcp_json_entry(
             &harness.id,
             &target.entry_shape,
             &cmd,
@@ -722,6 +771,7 @@ impl HarnessRegistryService {
             &host_ip,
             &hosts_env,
         );
+        decorate_antigravity_mcp_entry(&harness.id, &mut entry);
         container.insert(target.entry_key.clone(), entry);
 
         if let Some(ref ptr) = target.openai_provider_pointer {
@@ -1333,6 +1383,22 @@ fn build_mcp_json_entry(
             "env": env_obj
         }),
     }
+}
+
+fn decorate_antigravity_mcp_entry(harness_id: &str, entry: &mut Value) {
+    if !harness_id.eq_ignore_ascii_case("antigravity") {
+        return;
+    }
+    let Some(obj) = entry.as_object_mut() else {
+        return;
+    };
+    obj.entry("timeoutSeconds".to_string())
+        .or_insert(serde_json::json!(180));
+    obj.entry("tools".to_string()).or_insert(serde_json::json!({
+        "local_analyze": { "eager": true },
+        "local_execute": { "eager": true },
+        "local_agent": { "eager": true }
+    }));
 }
 
 /// Strips UTF-8 BOM, `//` single-line comments, `/* ... */` block comments, and trailing commas

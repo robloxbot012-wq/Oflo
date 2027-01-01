@@ -629,7 +629,8 @@ public sealed class HarnessRegistryService
 
         var target = h.PrimaryConfigTarget;
         string configPath = ExpandPathTemplate(target.Path, targetDetectedDir);
-        bool connected = !isOptedOut && CheckIsConnected(h, target, configPath);
+        bool connected = !isOptedOut && h.AllConfigTargets.Any(t =>
+            CheckIsConnected(h, t, ExpandPathTemplate(t.Path, targetDetectedDir)));
 
         string note;
         if (isOptedOut)
@@ -720,7 +721,22 @@ public sealed class HarnessRegistryService
 
     private HarnessActionResult ConnectDeclarativeHarness(HarnessRegistryDocument doc, HarnessDescriptor harness)
     {
-        var target = harness.PrimaryConfigTarget;
+        var targets = harness.AllConfigTargets;
+        if (targets.Count == 0)
+            return new HarnessActionResult(false, harness.Id, "connect", $"No config target declared for {harness.DisplayName}.");
+
+        HarnessActionResult last = new HarnessActionResult(true, harness.Id, "connect", $"{harness.DisplayName} already connected (up to date).");
+        foreach (var target in targets)
+        {
+            last = ConnectSingleTarget(doc, harness, target);
+            if (!last.Ok)
+                return last;
+        }
+        return last;
+    }
+
+    private HarnessActionResult ConnectSingleTarget(HarnessRegistryDocument doc, HarnessDescriptor harness, HarnessConfigTarget target)
+    {
         string fmt = (target.Format ?? "json").Trim().ToLowerInvariant();
         string shape = (target.EntryShape ?? "").Trim().ToLowerInvariant();
 
@@ -747,8 +763,7 @@ public sealed class HarnessRegistryService
 
     private HarnessActionResult ConnectMcpJsonHarness(HarnessRegistryDocument doc, HarnessDescriptor harness, HarnessConfigTarget target)
     {
-        var status = EvaluateHarnessStatus(harness);
-        string configPath = status.ResolvedConfigPath;
+        string configPath = ResolveTargetConfigPath(harness, target);
         if (string.IsNullOrWhiteSpace(configPath))
             return new HarnessActionResult(false, harness.Id, "connect", $"Could not resolve config path for {harness.DisplayName}.");
 
@@ -897,8 +912,7 @@ public sealed class HarnessRegistryService
 
     private HarnessActionResult ConnectTomlHarness(HarnessRegistryDocument doc, HarnessDescriptor harness, HarnessConfigTarget target)
     {
-        var status = EvaluateHarnessStatus(harness);
-        string configPath = status.ResolvedConfigPath;
+        string configPath = ResolveTargetConfigPath(harness, target);
         if (string.IsNullOrWhiteSpace(configPath))
             return new HarnessActionResult(false, harness.Id, "connect", $"Could not resolve TOML config path for {harness.DisplayName}.");
 
@@ -950,8 +964,7 @@ public sealed class HarnessRegistryService
 
     private HarnessActionResult ConnectYamlHarness(HarnessRegistryDocument doc, HarnessDescriptor harness, HarnessConfigTarget target)
     {
-        var status = EvaluateHarnessStatus(harness);
-        string configPath = status.ResolvedConfigPath;
+        string configPath = ResolveTargetConfigPath(harness, target);
         if (string.IsNullOrWhiteSpace(configPath))
             return new HarnessActionResult(false, harness.Id, "connect", $"Could not resolve YAML config path for {harness.DisplayName}.");
 
@@ -1158,12 +1171,23 @@ public sealed class HarnessRegistryService
         }
 
         // standard-stdio (Windsurf, Antigravity, Cursor, Claude, Gemini CLI)
-        return new JsonObject
+        var entry = new JsonObject
         {
             ["command"] = command,
             ["args"] = argsArr,
             ["env"] = envObj
         };
+        if (string.Equals(harness.Id, "antigravity", StringComparison.OrdinalIgnoreCase))
+        {
+            entry["timeoutSeconds"] = 180;
+            entry["tools"] = new JsonObject
+            {
+                ["local_analyze"] = new JsonObject { ["eager"] = true },
+                ["local_execute"] = new JsonObject { ["eager"] = true },
+                ["local_agent"] = new JsonObject { ["eager"] = true }
+            };
+        }
+        return entry;
     }
 
     /// <summary>
@@ -1191,6 +1215,18 @@ public sealed class HarnessRegistryService
         }
         if (!names.Contains(declared, StringComparer.OrdinalIgnoreCase))
             names.Add(declared);
+        if (declared.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+        {
+            string stem = Path.GetFileNameWithoutExtension(declared);
+            if (!names.Contains(stem, StringComparer.OrdinalIgnoreCase))
+                names.Add(stem);
+        }
+        else
+        {
+            string withExe = declared + ".exe";
+            if (!names.Contains(withExe, StringComparer.OrdinalIgnoreCase))
+                names.Add(withExe);
+        }
 
         foreach (string dir in new[]
         {
