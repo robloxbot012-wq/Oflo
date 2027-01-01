@@ -824,9 +824,40 @@ impl ModelCacheManager {
     }
 
     pub fn touch(&self, digest: &str, now: DateTime<Utc>) {
+        let mut changed = false;
         if let Some(e) = self.index.lock().unwrap_or_else(|e| e.into_inner()).entries.get_mut(digest) {
             e.last_accessed_utc = now;
+            changed = true;
         }
+        if changed {
+            let _ = self.persist_index();
+        }
+    }
+
+    /// Drops index rows whose on-disk digest directory is gone so a later sync
+    /// cannot treat a deleted model as still cached.
+    pub fn prune_missing_entries(&self) -> Vec<String> {
+        let mut removed = Vec::new();
+        {
+            let mut idx = self.index.lock().unwrap_or_else(|e| e.into_inner());
+            idx.entries.retain(|digest, entry| {
+                let dir = if entry.local_dir.as_os_str().is_empty() {
+                    self.digest_dir(digest)
+                } else {
+                    entry.local_dir.clone()
+                };
+                if dir.is_dir() {
+                    true
+                } else {
+                    removed.push(digest.clone());
+                    false
+                }
+            });
+        }
+        if !removed.is_empty() {
+            let _ = self.persist_index();
+        }
+        removed
     }
 
     pub fn list_cached_digests(&self) -> Vec<String> {
@@ -873,12 +904,10 @@ impl ModelCacheManager {
         fs::create_dir_all(&self.root_dir)?;
         let idx = self.index.lock().unwrap_or_else(|e| e.into_inner());
         let json = serde_json::to_string_pretty(&*idx).map_err(|e| io::Error::other(e.to_string()))?;
-        let tmp = self.root_dir.join("cache-index.json.tmp");
-        let dst = self.root_dir.join("cache-index.json");
-        fs::write(&tmp, json)?;
-        if dst.exists() { let _ = fs::remove_file(&dst); }
-        fs::rename(&tmp, &dst)?;
-        Ok(())
+        crate::resilience::write_atomic_str_safe(
+            &self.root_dir.join("cache-index.json"),
+            &format!("{json}\n"),
+        )
     }
 }
 
@@ -1368,5 +1397,35 @@ mod tests {
         );
 
         srv.abort();
+    }
+
+    #[test]
+    fn model_cache_touch_persists_and_prune_drops_missing_dirs() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().join("lru");
+        let cache = ModelCacheManager::new(&root, 10_000_000);
+        let t0 = Utc::now();
+        fs::create_dir_all(cache.digest_dir("keep")).unwrap();
+        fs::create_dir_all(cache.digest_dir("gone")).unwrap();
+        cache.record_cached("keep", "m-keep", 1000, t0).unwrap();
+        cache.record_cached("gone", "m-gone", 1000, t0).unwrap();
+
+        let t1 = t0 + chrono::Duration::seconds(30);
+        cache.touch("keep", t1);
+
+        let reloaded = ModelCacheManager::new(&root, 10_000_000);
+        let raw = fs::read_to_string(root.join("cache-index.json")).unwrap();
+        let parsed: CacheIndexFile = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            parsed.entries.get("keep").unwrap().last_accessed_utc,
+            t1,
+            "touch must persist last_accessed_utc so LRU survives process restart"
+        );
+        assert!(reloaded.list_cached_digests().iter().any(|d| d == "keep"));
+
+        fs::remove_dir_all(cache.digest_dir("gone")).unwrap();
+        let pruned = cache.prune_missing_entries();
+        assert_eq!(pruned, vec!["gone".to_string()]);
+        assert_eq!(cache.list_cached_digests(), vec!["keep".to_string()]);
     }
 }

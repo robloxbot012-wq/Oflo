@@ -510,7 +510,7 @@ pub fn probe_or_load_runtime_health(store: &OfloConfigStore) -> (RuntimeHealth, 
         if let Ok(cached) =
             serde_json::from_str::<RouterHealthCacheFile>(raw.trim_start_matches('\u{feff}'))
         {
-            let age_ms = now_ms.saturating_sub(cached.checked_at_ms);
+            let age_ms = now_ms - cached.checked_at_ms;
             let ttl = if cached.gpu_online {
                 ROUTER_HEALTH_ONLINE_TTL_MS
             } else {

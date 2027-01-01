@@ -857,7 +857,7 @@ fn build_cache_key(
     {
         hasher.update(b"explicit:");
         hasher.update(explicit.as_bytes());
-        return Some(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect());
+        hasher.update(b"|");
     }
 
     let temp = body

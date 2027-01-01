@@ -439,14 +439,24 @@ fn build_system_prompt(extra: &str) -> String {
     }
 }
 
-fn prompt_cache_hash(model: &str, sys: &str, usr: &str) -> String {
+fn resolved_num_predict(num_predict: u64) -> u64 {
+    if num_predict > 0 {
+        num_predict
+    } else {
+        4096
+    }
+}
+
+fn prompt_cache_hash(model: &str, sys: &str, usr: &str, num_predict: u64) -> String {
     let mut h = Sha256::new();
-    h.update(b"v3|");
+    h.update(b"v4|");
     h.update(model.as_bytes());
     h.update(b"|");
     h.update(sys.trim().as_bytes());
     h.update(b"|");
     h.update(usr.trim().as_bytes());
+    h.update(b"|max=");
+    h.update(resolved_num_predict(num_predict).to_string().as_bytes());
     hex::encode(h.finalize())
 }
 
@@ -925,7 +935,7 @@ impl LocalLlmClient {
 
         let model = resolve_active_model_name(&self.store);
         let sys_prompt = build_system_prompt(&req.system_prompt);
-        let cache_key = prompt_cache_hash(&model, &sys_prompt, &prompt);
+        let cache_key = prompt_cache_hash(&model, &sys_prompt, &prompt, req.num_predict);
         let prompt_bytes = prompt.len();
         let est_prompt_tokens = estimate_bpe_tokens(&prompt);
         let job_id = new_job_id();
@@ -1024,7 +1034,7 @@ impl LocalLlmClient {
             "stream": true,
             "stream_options": { "include_usage": true },
             "temperature": 0.0,
-            "max_tokens": if req.num_predict > 0 { req.num_predict } else { 4096 },
+            "max_tokens": resolved_num_predict(req.num_predict),
             "chat_template_kwargs": { "enable_thinking": false }
         });
 
@@ -1503,4 +1513,24 @@ struct StreamChatResult {
     measured_tps: f64,
     slot: i32,
     router_cache_hit: bool,
+}
+
+#[cfg(test)]
+mod prompt_cache_tests {
+    use super::*;
+
+    #[test]
+    fn prompt_cache_hash_includes_max_tokens() {
+        let a = prompt_cache_hash("qwen4", "sys", "hello", 128);
+        let b = prompt_cache_hash("qwen4", "sys", "hello", 4096);
+        let c = prompt_cache_hash("qwen4", "sys", "hello", 0);
+        let d = prompt_cache_hash("qwen4", "sys", "hello", 4096);
+        assert_ne!(a, b, "different max_tokens must not share a prompt cache entry");
+        assert_eq!(c, d, "num_predict=0 must hash as the 4096 default");
+        assert_eq!(
+            prompt_cache_hash("qwen4", "sys", "hello", 128),
+            a,
+            "hash must be stable"
+        );
+    }
 }

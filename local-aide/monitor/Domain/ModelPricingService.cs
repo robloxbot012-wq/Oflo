@@ -147,6 +147,10 @@ public sealed class ModelPricingService
                 }
                 catch { }
             }
+            else
+            {
+                _userOverrides = new Dictionary<string, ModelRate>(StringComparer.OrdinalIgnoreCase);
+            }
 
             if (File.Exists(LiteLlmCachePath))
             {
@@ -161,6 +165,10 @@ public sealed class ModelPricingService
                     }
                 }
                 catch { }
+            }
+            else
+            {
+                _liteLlmCache = new LiteLlmCacheEnvelope();
             }
         }
     }

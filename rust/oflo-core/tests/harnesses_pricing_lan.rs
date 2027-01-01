@@ -535,3 +535,51 @@ async fn github_device_flow_mock_and_payload_parser() {
 
     srv.abort();
 }
+
+#[test]
+fn pricing_reload_clears_deleted_override_and_litellm_cache_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let pricing = ModelPricingService::new(&state_dir);
+
+    oflo_core::pricing::write_pricing_override(
+        &state_dir,
+        "claude-opus-4-6",
+        ModelRate {
+            input_per_1m_usd: 42.0,
+            output_per_1m_usd: 84.0,
+            cache_read_per_1m_usd: 4.2,
+        },
+    )
+    .unwrap();
+    pricing.reload_disk_caches();
+    let overridden = pricing.resolve("claude-opus-4-6");
+    assert_eq!(overridden.source, PricingSource::UserOverride);
+    let gen_after_override = pricing.cache_generation();
+
+    fs::remove_file(state_dir.join("pricing-overrides.json")).unwrap();
+    pricing.reload_disk_caches();
+    let restored = pricing.resolve("claude-opus-4-6");
+    assert_ne!(
+        restored.source,
+        PricingSource::UserOverride,
+        "deleted pricing-overrides.json must drop in-memory user overrides"
+    );
+    assert!(pricing.cache_generation() > gen_after_override);
+
+    pricing
+        .ingest_litellm_json(
+            r#"{"claude-opus-4-6":{"input_cost_per_token":0.00001,"output_cost_per_token":0.00002}}"#,
+            Some("etag-1".into()),
+        )
+        .unwrap();
+    assert_eq!(pricing.resolve("claude-opus-4-6").source, PricingSource::LiteLlmCache);
+    fs::remove_file(state_dir.join("pricing-litellm-cache.json")).unwrap();
+    pricing.reload_disk_caches();
+    assert_ne!(
+        pricing.resolve("claude-opus-4-6").source,
+        PricingSource::LiteLlmCache,
+        "deleted pricing-litellm-cache.json must drop the in-memory LiteLLM catalog"
+    );
+}
