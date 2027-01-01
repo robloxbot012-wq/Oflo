@@ -14,6 +14,12 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+fn hostname_for_job() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "localhost".to_string())
+}
+
 const MAX_INPROCESS_HOPS: usize = 3;
 const MAX_READ_SLICE_LINES: usize = 120;
 const MAX_READ_SLICE_BYTES: usize = 8192;
@@ -399,6 +405,10 @@ pub async fn run_worker(args: &[String]) -> i32 {
         })
         .unwrap_or_default();
 
+    if let Some(obj) = state.as_object_mut() {
+        obj.insert("pid".into(), json!(std::process::id()));
+        obj.insert("sourceHost".into(), json!(hostname_for_job()));
+    }
     update_job_state(&path, &mut state, "running", 1, "running local LLM", "", "");
 
     let store = Arc::new(OfloConfigStore::new(OfloConfigStore::default_state_dir(), None));

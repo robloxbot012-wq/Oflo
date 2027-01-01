@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 pub const PROGRAM_DATA_ROOT: &str = r"C:\ProgramData\LocalAideServerMode";
 
@@ -206,6 +207,7 @@ impl ServerModeController {
         let last_op_path = state_dir.join("last-operation.json");
 
         if helper_present {
+            let previous_mtime = last_operation_mtime(&last_op_path);
             let mut cmd = Command::new("schtasks.exe");
             cmd.args(["/Run", "/TN", &format!(r"\LocalAideServerMode\{task_name}")]);
             #[cfg(windows)]
@@ -215,16 +217,22 @@ impl ServerModeController {
             }
             if let Ok(out) = cmd.output() {
                 if out.status.success() {
-                    if let Ok(raw) = fs::read_to_string(&last_op_path) {
-                        if let Some(parsed) = parse_operation_result_json(&raw) {
-                            return parsed;
-                        }
+                    if let Some(parsed) = wait_for_fresh_operation_result(
+                        &last_op_path,
+                        previous_mtime,
+                        Duration::from_secs(90),
+                    )
+                    .await
+                    {
+                        return parsed;
                     }
                     return ServerModeOperationResult {
-                        ok: true,
+                        ok: false,
                         action: format!("Apply{}", level.ps_arg()),
-                        exit_code: 0,
-                        summary: format!("Scheduled task {task_name} triggered."),
+                        exit_code: -1,
+                        summary: format!(
+                            "Timed out waiting for scheduled task \\LocalAideServerMode\\{task_name} to finish."
+                        ),
                         ..ServerModeOperationResult::default()
                     };
                 }
@@ -516,6 +524,7 @@ impl ServerModeController {
         let last_op_path = state_dir.join("last-operation.json");
 
         if helper_present {
+            let previous_mtime = last_operation_mtime(&last_op_path);
             let mut cmd = Command::new("schtasks.exe");
             cmd.args(["/Run", "/TN", &format!(r"\LocalAideServerMode\{task_name}")]);
             #[cfg(windows)]
@@ -525,16 +534,22 @@ impl ServerModeController {
             }
             if let Ok(out) = cmd.output() {
                 if out.status.success() {
-                    if let Ok(raw) = fs::read_to_string(&last_op_path) {
-                        if let Some(parsed) = parse_operation_result_json(&raw) {
-                            return parsed;
-                        }
+                    if let Some(parsed) = wait_for_fresh_operation_result(
+                        &last_op_path,
+                        previous_mtime,
+                        Duration::from_secs(90),
+                    )
+                    .await
+                    {
+                        return parsed;
                     }
                     return ServerModeOperationResult {
-                        ok: true,
+                        ok: false,
                         action: format!("{action:?}"),
-                        exit_code: 0,
-                        summary: format!("Scheduled task {task_name} triggered."),
+                        exit_code: -1,
+                        summary: format!(
+                            "Timed out waiting for scheduled task \\LocalAideServerMode\\{task_name} to finish."
+                        ),
                         ..ServerModeOperationResult::default()
                     };
                 }
@@ -743,6 +758,42 @@ pub fn parse_state_json(json: &str) -> ServerModeSnapshot {
     }
 }
 
+fn last_operation_mtime(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+fn operation_result_is_fresh(
+    previous_mtime: Option<SystemTime>,
+    current_mtime: Option<SystemTime>,
+) -> bool {
+    match (previous_mtime, current_mtime) {
+        (None, Some(_)) => true,
+        (Some(prev), Some(cur)) => cur > prev,
+        _ => false,
+    }
+}
+
+async fn wait_for_fresh_operation_result(
+    last_op_path: &Path,
+    previous_mtime: Option<SystemTime>,
+    timeout: Duration,
+) -> Option<ServerModeOperationResult> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let current_mtime = last_operation_mtime(last_op_path);
+        if !operation_result_is_fresh(previous_mtime, current_mtime) {
+            continue;
+        }
+        if let Ok(raw) = fs::read_to_string(last_op_path) {
+            if let Some(parsed) = parse_operation_result_json(&raw) {
+                return Some(parsed);
+            }
+        }
+    }
+    None
+}
+
 pub fn parse_operation_result_json(json: &str) -> Option<ServerModeOperationResult> {
     let trimmed = json.trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
@@ -806,6 +857,12 @@ mod cluster_server_mode_tests {
             true,
         );
         assert!(sweep_args.windows(2).any(|w| w[0] == "-Action" && w[1] == "SweepProcesses"));
+        assert!(!operation_result_is_fresh(None, None));
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
+        let t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(11);
+        assert!(operation_result_is_fresh(None, Some(t0)));
+        assert!(!operation_result_is_fresh(Some(t0), Some(t0)));
+        assert!(operation_result_is_fresh(Some(t0), Some(t1)));
         assert!(sweep_args.contains(&"-ClusterAppliance".to_string()));
         assert!(sweep_args.contains(&"-ForceHost".to_string()));
         assert!(sweep_args.contains(&"-DryRun".to_string()));

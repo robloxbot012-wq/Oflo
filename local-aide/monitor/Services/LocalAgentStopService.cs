@@ -201,6 +201,50 @@ public sealed class LocalAgentStopService
         return new LocalAgentStopResult(stoppedJobs, killedPids, releasedSlots, notifiedRemote, msg);
     }
 
+    internal static bool IsKillableLocalAgentProcess(string? processName, string? commandLine)
+    {
+        string name = (processName ?? "").Trim();
+        string cmd = commandLine ?? "";
+        if (name.Equals("oflo-mcp", StringComparison.OrdinalIgnoreCase))
+            return cmd.IndexOf("agent-worker", StringComparison.OrdinalIgnoreCase) >= 0;
+        if (name.Equals("node", StringComparison.OrdinalIgnoreCase))
+        {
+            return cmd.IndexOf("local-agent-runner", StringComparison.OrdinalIgnoreCase) >= 0
+                || cmd.IndexOf("agent-worker", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+        return false;
+    }
+
+    private static string? TryReadCommandLine(int pid)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = "powershell.exe",
+                Arguments = $"-NoProfile -NonInteractive -Command \"(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine\"",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            using var reader = Process.Start(psi);
+            if (reader == null) return null;
+            string output = reader.StandardOutput.ReadToEnd();
+            if (!reader.WaitForExit(4000))
+            {
+                try { reader.Kill(); } catch { }
+                return null;
+            }
+            string trimmed = (output ?? "").Trim();
+            return string.IsNullOrWhiteSpace(trimmed) ? null : trimmed;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     private static bool TryKillVerifiedNodeProcess(int pid)
     {
         if (pid <= 0 || pid == Environment.ProcessId) return false;
@@ -209,7 +253,8 @@ public sealed class LocalAgentStopService
             using var proc = Process.GetProcessById(pid);
             if (proc.HasExited) return false;
             string name = (proc.ProcessName ?? "").Trim();
-            if (!string.Equals(name, "node", StringComparison.OrdinalIgnoreCase))
+            string? cmd = TryReadCommandLine(pid);
+            if (!IsKillableLocalAgentProcess(name, cmd))
                 return false;
             proc.Kill(entireProcessTree: true);
             return true;

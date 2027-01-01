@@ -32,7 +32,8 @@ $taskNames = @(
     'Apply-DedicatedAI',
     'Restore-Live',
     'Restore-Full',
-    'Reconcile'
+    'Reconcile',
+    'Sweep-Processes'
 )
 
 if (-not (Test-ServerModeAdmin) -and -not $DryRun) {
@@ -158,7 +159,8 @@ $taskSpecs = @(
     @{ Name = 'Apply-DedicatedAI';      Args = "$baseArgs -Action Apply -Level Aggressive"; Logon = $false },
     @{ Name = 'Restore-Live';           Args = "$baseArgs -Action Restore -Scope All";      Logon = $false },
     @{ Name = 'Restore-Full';           Args = "$baseArgs -Action Restore -Scope All -RevertBootTier"; Logon = $false },
-    @{ Name = 'Reconcile';              Args = "$baseArgs -Action Reconcile";               Logon = $true  }
+    @{ Name = 'Reconcile';              Args = "$baseArgs -Action Reconcile";               Logon = $true  },
+    @{ Name = 'Sweep-Processes';        Args = "$baseArgs -Action SweepProcesses -ClusterAppliance"; Logon = $false }
 )
 
 $principal = New-ScheduledTaskPrincipal -UserId $TargetUser -LogonType Interactive -RunLevel Highest
