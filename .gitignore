@@ -66,4 +66,14 @@ node_modules/
 Thumbs.db
 *.tmp
 *.bak
+
+# IDE local state. Shared VS Code files stay trackable via the exceptions below.
 .vs/
+.idea/
+*.user
+*.suo
+**/.vscode/*
+!**/.vscode/settings.json
+!**/.vscode/extensions.json
+!**/.vscode/launch.json
+!**/.vscode/tasks.json
