@@ -14,7 +14,7 @@ param(
     [switch]$NoTask,
     [switch]$InstallHelper,
     [switch]$DryRun,
-    [int[]]$FirewallPorts = @(11434, 11435, 11437),
+    [int[]]$FirewallPorts = @(11434, 11435, 11437, 11438, 50052),
     [string]$ConfigPath,
     [string]$StateDir
 )

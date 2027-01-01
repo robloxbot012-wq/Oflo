@@ -68,6 +68,13 @@ public static class ControlPlaneRoleExtensions
         ConnectivityRole.LanClient or ConnectivityRole.ClusterWorker;
 
     /// <summary>
+    /// True when <c>:11434</c> / <c>:11435</c> / <c>:11438</c> bind <c>0.0.0.0</c> with LAN accept-filtering.
+    /// Standalone and LanClient stay loopback-only.
+    /// </summary>
+    public static bool BindsLan(this ConnectivityRole role) => role is
+        ConnectivityRole.LanHost or ConnectivityRole.ClusterServer or ConnectivityRole.ClusterWorker;
+
+    /// <summary>
     /// True when <c>oflo-mcp.exe daemon :11438</c> should run locally on this machine.
     /// Runs in ALL local roles (Standalone, LanHost, ClusterServer, ClusterWorker).
     /// </summary>

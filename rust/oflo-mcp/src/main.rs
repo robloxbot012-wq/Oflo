@@ -956,7 +956,10 @@ pub async fn run_train_cli(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm_client::{resolve_lan_endpoints, validate_lan_host, LlmRequest};
+    use crate::llm_client::{
+        default_monitor_port_for_host, resolve_lan_endpoints, validate_lan_host,
+        DEFAULT_LAN_MONITOR_PORT, DEFAULT_MONITOR_PORT, LlmRequest,
+    };
     use crate::mcp::{read_next_message, run_mcp_loop, write_message, Framing};
     use crate::switch_engine::{build_switch_plan, parse_switch_engine_args};
     use crate::zero_llm::{apply_text_patches, is_sensitive_write_path, TextPatch};
@@ -973,9 +976,22 @@ mod tests {
         assert_eq!(validate_lan_host("10.0.0.8").unwrap(), "10.0.0.8");
         assert_eq!(validate_lan_host("172.16.5.2").unwrap(), "172.16.5.2");
         assert_eq!(validate_lan_host("127.0.0.1").unwrap(), "127.0.0.1");
+        assert_eq!(
+            validate_lan_host("http://192.168.137.1:11434").unwrap(),
+            "192.168.137.1"
+        );
+        assert_eq!(
+            validate_lan_host("192.168.1.10:11435 (Ethernet · 2.5 Gbps)").unwrap(),
+            "192.168.1.10"
+        );
         assert!(validate_lan_host("100.64.0.1").is_err());
         assert!(validate_lan_host("100.127.255.10").is_err());
         assert!(validate_lan_host("8.8.8.8").is_err());
+        assert_eq!(default_monitor_port_for_host("127.0.0.1"), DEFAULT_MONITOR_PORT);
+        assert_eq!(
+            default_monitor_port_for_host("http://192.168.137.1:11434"),
+            DEFAULT_LAN_MONITOR_PORT
+        );
 
         let tmp = TempDir::new().unwrap();
         let state_dir = tmp.path().join("local-aide").join("state");

@@ -2845,17 +2845,25 @@ async fn main() {
     .expect("axum serve failed");
 }
 
-fn check_router_peer_policy(state: &AppState, peer_ip: std::net::IpAddr) -> Result<(), Response> {
-    let role = state
-        .load_live_oflo_config()
-        .map(|c| c.effective_connectivity_role())
-        .unwrap_or(ConnectivityRole::LanHost);
-    let policy = if role == ConnectivityRole::Standalone {
-        LanAddressPolicy::loopback_only()
-    } else {
+pub(crate) fn router_peer_policy(
+    role: ConnectivityRole,
+    cluster_enabled: bool,
+) -> LanAddressPolicy {
+    // Must match `effective_router_bind_host`: LAN bind (`0.0.0.0`) iff `binds_lan()` or
+    // leftover `cluster.enabled`. Standalone+cluster.enabled used to bind LAN then 403 RFC1918.
+    if role.binds_lan() || cluster_enabled {
         LanAddressPolicy::private_lan_and_direct_ethernet()
-    };
-    policy.check_http_peer(peer_ip)
+    } else {
+        LanAddressPolicy::loopback_only()
+    }
+}
+
+fn check_router_peer_policy(state: &AppState, peer_ip: std::net::IpAddr) -> Result<(), Response> {
+    let (role, cluster_enabled) = state
+        .load_live_oflo_config()
+        .map(|c| (c.effective_connectivity_role(), c.cluster.enabled))
+        .unwrap_or((ConnectivityRole::LanHost, true));
+    router_peer_policy(role, cluster_enabled).check_http_peer(peer_ip)
 }
 
 async fn router_lan_policy_middleware(
@@ -2863,10 +2871,11 @@ async fn router_lan_policy_middleware(
     req: Request,
     next: Next,
 ) -> Response {
-    if let Some(ConnectInfo(addr)) = req.extensions().get::<ConnectInfo<SocketAddr>>() {
-        if let Err(resp) = check_router_peer_policy(&state, addr.ip()) {
-            return resp;
-        }
+    let Some(ConnectInfo(addr)) = req.extensions().get::<ConnectInfo<SocketAddr>>() else {
+        return oflo_core::forbidden_peer_response();
+    };
+    if let Err(resp) = check_router_peer_policy(&state, addr.ip()) {
+        return resp;
     }
     next.run(req).await
 }

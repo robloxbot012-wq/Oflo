@@ -16,7 +16,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_MODEL: &str = "";
 pub const DEFAULT_ROUTER_PORT: u16 = 11434;
+/// Local `:11438` control-plane daemon (loopback `oflo-mcp daemon`).
 pub const DEFAULT_MONITOR_PORT: u16 = 11438;
+/// Remote LAN monitor / `LanStatsServer` proxy (`:11435`).
+pub const DEFAULT_LAN_MONITOR_PORT: u16 = 11435;
 pub const STATIC_SYSTEM_PREFIX: &str = "You are Local Aide on the local Oflo AI host. Follow user instructions precisely and concisely. Cite exact file paths, line numbers, symbols, exit codes, and error lines when relevant. Output only what is requested with zero filler.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,25 +66,35 @@ pub fn validate_lan_host_with_link_local(
     raw: &str,
     allow_link_local: bool,
 ) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("empty host".into());
+    if allow_link_local {
+        lan_policy::validate_cluster_peer_ip(raw, true).map_err(|e| {
+            if raw.trim().is_empty() {
+                "empty host".into()
+            } else {
+                e
+            }
+        })
+    } else {
+        lan_policy::validate_manual_lan_ip(raw).map_err(|e| {
+            if raw.trim().is_empty() {
+                "empty host".into()
+            } else {
+                e
+            }
+        })
     }
-    if trimmed.eq_ignore_ascii_case("localhost") {
-        return Ok("127.0.0.1".into());
+}
+
+/// Loopback inference talks to the local `:11438` daemon; remote LAN hosts use `:11435`.
+pub fn default_monitor_port_for_host(raw_host: &str) -> u16 {
+    let Ok(clean) = validate_lan_host_with_link_local(raw_host, true) else {
+        return DEFAULT_LAN_MONITOR_PORT;
+    };
+    if clean == "127.0.0.1" || clean == "::1" {
+        DEFAULT_MONITOR_PORT
+    } else {
+        DEFAULT_LAN_MONITOR_PORT
     }
-    let ip: IpAddr = trimmed
-        .parse()
-        .map_err(|_| format!("non-IP host '{trimmed}' rejected by LAN policy"))?;
-    if lan_policy::is_tailscale_cgnat(ip) {
-        return Err(format!("Tailscale CGNAT address '{trimmed}' is forbidden"));
-    }
-    let allowed = lan_policy::is_trusted_lan_or_loopback(ip)
-        || (allow_link_local && lan_policy::is_rfc3927_link_local(ip));
-    if !allowed {
-        return Err(format!("Non-RFC1918 address '{trimmed}' is forbidden"));
-    }
-    Ok(lan_policy::normalize_ip(ip).to_string())
 }
 
 fn parse_http_url_host_port(url: &str, default_port: u16) -> Option<(String, u16)> {
@@ -182,7 +195,7 @@ pub fn resolve_lan_endpoints(store: &OfloConfigStore) -> Vec<ResolvedEndpoint> {
                 let mon_port = env::var("LOCAL_AIDE_MONITOR_PORT")
                     .ok()
                     .and_then(|s| s.parse::<u16>().ok())
-                    .unwrap_or(DEFAULT_MONITOR_PORT);
+                    .unwrap_or_else(|| default_monitor_port_for_host(&h));
                 push_resolved_endpoint_with_policy(
                     &mut out,
                     &h,
@@ -204,8 +217,7 @@ pub fn resolve_lan_endpoints(store: &OfloConfigStore) -> Vec<ResolvedEndpoint> {
     let monitor_port_default = env::var("LOCAL_AIDE_CONTROL_PORT")
         .or_else(|_| env::var("LOCAL_AIDE_MONITOR_PORT"))
         .ok()
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(DEFAULT_MONITOR_PORT);
+        .and_then(|s| s.parse::<u16>().ok());
 
     // 2. Explicit LOCAL_AIDE_HOSTS env override (filtered strictly through lan_policy;
     //    never fall through to config/loopback if explicitly set and all hosts fail validation)
@@ -223,11 +235,12 @@ pub fn resolve_lan_endpoints(store: &OfloConfigStore) -> Vec<ResolvedEndpoint> {
             };
             for item in list {
                 let (h, p) = split_host_port(&item, router_port_default);
+                let mon = monitor_port_default.unwrap_or_else(|| default_monitor_port_for_host(&h));
                 push_resolved_endpoint_with_policy(
                     &mut out,
                     &h,
                     p,
-                    monitor_port_default,
+                    mon,
                     default_token.clone(),
                     allow_link_local,
                 );
@@ -250,7 +263,7 @@ pub fn resolve_lan_endpoints(store: &OfloConfigStore) -> Vec<ResolvedEndpoint> {
             &mut out,
             "127.0.0.1",
             router_port_default,
-            monitor_port_default,
+            monitor_port_default.unwrap_or(DEFAULT_MONITOR_PORT),
             default_token,
         );
         return out;
@@ -285,11 +298,13 @@ pub fn resolve_lan_endpoints(store: &OfloConfigStore) -> Vec<ResolvedEndpoint> {
         for peer in &cfg.cluster.manual_peer_ips {
             let (host, port) = split_host_port(peer, router_port_default);
             if !is_virtual_nic(&host) {
+                let mon =
+                    monitor_port_default.unwrap_or_else(|| default_monitor_port_for_host(&host));
                 push_resolved_endpoint_with_policy(
                     &mut out,
                     &host,
                     port,
-                    monitor_port_default,
+                    mon,
                     default_token.clone(),
                     allow_link_local,
                 );
@@ -316,11 +331,12 @@ pub fn resolve_lan_endpoints(store: &OfloConfigStore) -> Vec<ResolvedEndpoint> {
     for h in read_json_file_hosts(&local_aide_root.join("config.json"), &["hosts"]) {
         let (host, port) = split_host_port(&h, router_port_default);
         if host != "127.0.0.1" && host != "localhost" && !is_virtual_nic(&host) {
+            let mon = monitor_port_default.unwrap_or_else(|| default_monitor_port_for_host(&host));
             push_resolved_endpoint_with_policy(
                 &mut out,
                 &host,
                 port,
-                monitor_port_default,
+                mon,
                 default_token.clone(),
                 allow_link_local,
             );
@@ -330,11 +346,12 @@ pub fn resolve_lan_endpoints(store: &OfloConfigStore) -> Vec<ResolvedEndpoint> {
     for h in read_json_file_hosts(&jstack_local, &["localAide", "lanHosts"]) {
         let (host, port) = split_host_port(&h, router_port_default);
         if host != "127.0.0.1" && host != "localhost" && !is_virtual_nic(&host) {
+            let mon = monitor_port_default.unwrap_or_else(|| default_monitor_port_for_host(&host));
             push_resolved_endpoint_with_policy(
                 &mut out,
                 &host,
                 port,
-                monitor_port_default,
+                mon,
                 default_token.clone(),
                 allow_link_local,
             );
@@ -344,12 +361,11 @@ pub fn resolve_lan_endpoints(store: &OfloConfigStore) -> Vec<ResolvedEndpoint> {
 }
 
 fn split_host_port(raw: &str, default_port: u16) -> (String, u16) {
-    if let Some((h, p)) = raw.trim().rsplit_once(':') {
-        if let Ok(port) = p.parse::<u16>() {
-            return (h.trim().to_string(), port);
-        }
+    let (host, extracted_port) = lan_policy::extract_ip_and_optional_port(raw);
+    if host.is_empty() {
+        return (raw.trim().to_string(), default_port);
     }
-    (raw.trim().to_string(), default_port)
+    (host, extracted_port.unwrap_or(default_port))
 }
 
 pub fn resolve_active_model_name(store: &OfloConfigStore) -> String {

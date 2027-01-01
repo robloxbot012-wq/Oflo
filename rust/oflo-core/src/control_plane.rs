@@ -1268,22 +1268,24 @@ pub async fn lan_address_policy_middleware(
     req: Request,
     next: Next,
 ) -> Response {
-    if let Some(ConnectInfo(addr)) = req.extensions().get::<ConnectInfo<SocketAddr>>() {
-        let cfg = st.config_store.load();
-        let role = cfg.effective_connectivity_role();
-        let policy = if role.binds_lan() {
-            LanAddressPolicy {
-                allow_lan_peers: true,
-                allow_wired_link_local: crate::config::allows_wired_link_local(&cfg)
-                    || st.has_physical_wired_link_local_nic(),
-            }
-        } else {
-            // Standalone accepts loopback only; LAN/Tailscale/WAN peers get 403 even if reachable.
-            LanAddressPolicy::loopback_only()
-        };
-        if let Err(resp) = policy.check_http_peer(addr.ip()) {
-            return resp;
+    let Some(ConnectInfo(addr)) = req.extensions().get::<ConnectInfo<SocketAddr>>() else {
+        // Fail closed: never serve LAN/control endpoints without a verified TCP peer.
+        return lan_policy::forbidden_peer_response();
+    };
+    let cfg = st.config_store.load();
+    let role = cfg.effective_connectivity_role();
+    let policy = if role.binds_lan() {
+        LanAddressPolicy {
+            allow_lan_peers: true,
+            allow_wired_link_local: crate::config::allows_wired_link_local(&cfg)
+                || st.has_physical_wired_link_local_nic(),
         }
+    } else {
+        // Standalone accepts loopback only; LAN/Tailscale/WAN peers get 403 even if reachable.
+        LanAddressPolicy::loopback_only()
+    };
+    if let Err(resp) = policy.check_http_peer(addr.ip()) {
+        return resp;
     }
     next.run(req).await
 }

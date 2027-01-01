@@ -17,6 +17,25 @@ namespace LocalAideMonitor.Tests;
 public sealed class ConnectionResilienceOverhaulTests
 {
     [Fact]
+    public void ConnectivityRole_BindsLan_MatchesRust_AndLanStatsServerListenAddress()
+    {
+        Assert.False(ConnectivityRole.Standalone.BindsLan());
+        Assert.True(ConnectivityRole.LanHost.BindsLan());
+        Assert.False(ConnectivityRole.LanClient.BindsLan());
+        Assert.True(ConnectivityRole.ClusterServer.BindsLan());
+        Assert.True(ConnectivityRole.ClusterWorker.BindsLan());
+
+        Assert.Equal(IPAddress.Loopback, LanStatsServer.ResolveListenAddress(OfloConfig.Default));
+        Assert.Equal(IPAddress.Any, LanStatsServer.ResolveListenAddress(OfloConfig.Default with { Role = OfloRole.Host }));
+        Assert.Equal(IPAddress.Any, LanStatsServer.ResolveListenAddress(OfloConfig.Default with
+        {
+            Role = OfloRole.Cluster,
+            Cluster = ClusterConfigDto.Default with { Enabled = true, NodeMode = ClusterMachineRole.Host }
+        }));
+        Assert.Equal(IPAddress.Loopback, LanStatsServer.ResolveListenAddress(OfloConfig.Default with { Role = OfloRole.Client }));
+    }
+
+    [Fact]
     public void LanAddressPolicy_ClassifyAdapterLinkClass_ParityWithRust_FiltersVpnsAndVirtuals_AndRecognizesUsbEthernet()
     {
         Assert.Equal((ClusterLinkClass.Unknown, true), LanAddressPolicy.ClassifyAdapterLinkClass(NetworkInterfaceType.Ethernet, "Wintun Userspace Tunnel", "Tailscale"));

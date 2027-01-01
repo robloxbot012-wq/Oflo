@@ -448,23 +448,28 @@ impl LanAddressPolicy {
     }
 
     pub fn check_http_peer(self, remote_ip: IpAddr) -> Result<(), axum::response::Response> {
-        use axum::http::StatusCode;
-        use axum::response::IntoResponse;
-        use axum::Json;
         if self.permits_peer_ip(remote_ip) {
             Ok(())
         } else {
-            Err((
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({
-                    "ok": false,
-                    "error": "forbidden",
-                    "detail": "Peer IP rejected by Oflo LanAddressPolicy (loopback, RFC1918, and physical direct Ethernet only; Tailscale/WAN denied)."
-                })),
-            )
-                .into_response())
+            Err(forbidden_peer_response())
         }
     }
+}
+
+/// Shared 403 body for LAN-policy rejects, including missing `ConnectInfo` (fail-closed).
+pub fn forbidden_peer_response() -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::Json;
+    (
+        StatusCode::FORBIDDEN,
+        Json(serde_json::json!({
+            "ok": false,
+            "error": "forbidden",
+            "detail": "Peer IP rejected by Oflo LanAddressPolicy (loopback, RFC1918, and physical direct Ethernet only; Tailscale/WAN denied)."
+        })),
+    )
+        .into_response()
 }
 
 /// Checks standard private LAN + loopback boundary for HTTP endpoints (rejects `100.64.0.0/10` + WAN).
@@ -704,8 +709,61 @@ pub fn is_trusted_cluster_lan_ip(ip: IpAddr, link_class: LinkClass) -> bool {
     link_class == LinkClass::WiredEthernet && is_rfc3927_link_local(norm)
 }
 
+/// Extracts an IPv4/IPv6 host and optional port from user input such as
+/// `192.168.1.10`, `192.168.1.10:11435`, `http://192.168.1.10:11435`,
+/// `[::1]:11434`, or a pasted readout line like `192.168.1.10:11435 (Ethernet · 2.5 Gbps)`.
+/// Parity with C# `LanAddressPolicy.ExtractIpAndOptionalPort`.
+pub fn extract_ip_and_optional_port(raw: &str) -> (String, Option<u16>) {
+    let mut s = raw.trim().to_string();
+    if s.is_empty() {
+        return (String::new(), None);
+    }
+
+    let lower = s.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("http://") {
+        s = s[s.len() - rest.len()..].to_string();
+    } else if let Some(rest) = lower.strip_prefix("https://") {
+        s = s[s.len() - rest.len()..].to_string();
+    }
+
+    if let Some(idx) = s.find('/') {
+        s.truncate(idx);
+    }
+    if let Some(idx) = s.find(|c: char| c.is_whitespace() || c == '(') {
+        s.truncate(idx);
+    }
+    s = s.trim().to_string();
+    if s.is_empty() {
+        return (String::new(), None);
+    }
+
+    if let Some(rest) = s.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            let host = rest[..end].trim().to_string();
+            let tail = rest[end + 1..].trim();
+            let port = tail
+                .strip_prefix(':')
+                .and_then(|p| p.trim().parse::<u16>().ok())
+                .filter(|p| *p >= 1);
+            return (host, port);
+        }
+    }
+
+    if let Some(colon) = s.find(':') {
+        if s[colon + 1..].find(':').is_none() {
+            let host = s[..colon].trim().to_string();
+            if let Ok(port) = s[colon + 1..].trim().parse::<u16>() {
+                if port >= 1 {
+                    return (host, Some(port));
+                }
+            }
+        }
+    }
+    (s, None)
+}
+
 pub fn validate_manual_lan_ip(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
+    let (trimmed, _) = extract_ip_and_optional_port(raw);
     if trimmed.is_empty() {
         return Err(
             "Enter a private LAN IPv4 address (e.g. 192.168.1.20 or 10.0.0.5).".to_string(),
@@ -735,7 +793,7 @@ pub fn validate_manual_lan_ip(raw: &str) -> Result<String, String> {
 /// when `allow_wired_link_local == true` (direct Ethernet-to-Ethernet cable mode). Strictly rejects
 /// Tailscale `100.64.0.0/10` and public IPs.
 pub fn validate_cluster_peer_ip(raw: &str, allow_wired_link_local: bool) -> Result<String, String> {
-    let trimmed = raw.trim();
+    let (trimmed, _) = extract_ip_and_optional_port(raw);
     if trimmed.is_empty() {
         return Err("Enter a private LAN or direct-Ethernet IPv4 address.".to_string());
     }
@@ -1737,5 +1795,48 @@ mod tests {
             ClusterTransportMode::Auto
         )
         .is_none());
+    }
+
+    #[test]
+    fn extract_ip_and_optional_port_strips_urls_readouts_and_bracketed_ipv6() {
+        assert_eq!(
+            extract_ip_and_optional_port("192.168.137.1:11435 (Ethernet · 2.5 Gbps)"),
+            ("192.168.137.1".into(), Some(11435))
+        );
+        assert_eq!(
+            extract_ip_and_optional_port("http://192.168.1.10:11435/"),
+            ("192.168.1.10".into(), Some(11435))
+        );
+        assert_eq!(
+            extract_ip_and_optional_port("HTTP://169.254.22.10:11438"),
+            ("169.254.22.10".into(), Some(11438))
+        );
+        assert_eq!(
+            extract_ip_and_optional_port("[::1]:11434"),
+            ("::1".into(), Some(11434))
+        );
+        assert_eq!(extract_ip_and_optional_port("10.0.0.5"), ("10.0.0.5".into(), None));
+    }
+
+    #[test]
+    fn validate_lan_and_cluster_ips_accept_pasted_urls_and_reject_tailscale() {
+        assert_eq!(
+            validate_manual_lan_ip("http://192.168.137.1:11434").unwrap(),
+            "192.168.137.1"
+        );
+        assert_eq!(
+            validate_cluster_peer_ip("192.168.1.10:11435 (Ethernet · 2.5 Gbps)", false).unwrap(),
+            "192.168.1.10"
+        );
+        assert_eq!(
+            validate_cluster_peer_ip("http://169.254.22.10:11435/", true).unwrap(),
+            "169.254.22.10"
+        );
+        assert!(validate_cluster_peer_ip("100.64.10.1:11435", true).is_err());
+        assert!(validate_manual_lan_ip("http://8.8.8.8:11434").is_err());
+        let lan = LanAddressPolicy::private_lan_and_direct_ethernet();
+        assert!(lan.permits_peer_ip("::1".parse().unwrap()));
+        assert!(lan.permits_peer_ip("::ffff:192.168.0.101".parse().unwrap()));
+        assert!(!lan.permits_peer_ip("::ffff:100.64.1.2".parse().unwrap()));
     }
 }

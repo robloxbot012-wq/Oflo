@@ -989,7 +989,7 @@ public partial class ServerSettingsPanel : UserControl
             : (!string.IsNullOrWhiteSpace(sysSnap.Metrics?.ActivePowerPlan) ? sysSnap.Metrics!.ActivePowerPlan : (sysSnap.Summary?.ActivePowerPlan ?? "—")));
         PowerPlanText.Text = string.IsNullOrWhiteSpace(powerPlan) ? "—" : powerPlan;
 
-        LanPortsText.Text = "11434 / 11435 / 11437";
+        LanPortsText.Text = "11434 / 11435 / 11437 / 11438";
         if (isClusterHost)
         {
             PairedClientsText.Text = cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip)

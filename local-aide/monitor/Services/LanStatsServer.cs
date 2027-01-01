@@ -399,7 +399,7 @@ public sealed partial class LanStatsServer : IDisposable
             return;
         var cfg = OfloConfigStore?.Load();
         if (cfg == null) return;
-        bool isLanServer = cfg.Role == OfloRole.Host || OfloConfigStore.IsClusterServer(cfg);
+        bool isLanServer = ControlPlaneRoleExtensions.FromOfloConfig(cfg).BindsLan();
         if (!isLanServer) return;
 
         if (FirewallEnsureOverride != null)
@@ -415,11 +415,18 @@ public sealed partial class LanStatsServer : IDisposable
         }
     }
 
+    internal static IPAddress ResolveListenAddress(OfloConfig? cfg)
+    {
+        return ControlPlaneRoleExtensions.FromOfloConfig(cfg).BindsLan()
+            ? IPAddress.Any
+            : IPAddress.Loopback;
+    }
+
     private bool TryBindAndStartListenerOnce()
     {
         try
         {
-            var listener = new TcpListener(IPAddress.Any, _port);
+            var listener = new TcpListener(ResolveListenAddress(OfloConfigStore?.Load()), _port);
             listener.Start();
             Volatile.Write(ref _listener, listener);
             _ = Task.Run(() => AcceptLoopAsync(_cts.Token));

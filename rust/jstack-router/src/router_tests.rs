@@ -2576,6 +2576,27 @@ fn router_bind_host_promotes_loopback_to_0_0_0_0_in_host_and_cluster_server_mode
     );
 }
 
+#[test]
+fn router_peer_policy_matches_lan_bind_including_standalone_cluster_enabled() {
+    let rfc: std::net::IpAddr = "192.168.137.2".parse().unwrap();
+    let ts: std::net::IpAddr = "100.64.1.2".parse().unwrap();
+    let lo: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+
+    let host = router_peer_policy(ConnectivityRole::LanHost, false);
+    assert!(host.permits_peer_ip(rfc));
+    assert!(host.permits_peer_ip(lo));
+    assert!(!host.permits_peer_ip(ts));
+
+    let standalone = router_peer_policy(ConnectivityRole::Standalone, false);
+    assert!(standalone.permits_peer_ip(lo));
+    assert!(!standalone.permits_peer_ip(rfc));
+
+    // Bind path promotes Standalone+cluster.enabled to 0.0.0.0; policy must not 403 RFC1918.
+    let leftover = router_peer_policy(ConnectivityRole::Standalone, true);
+    assert!(leftover.permits_peer_ip(rfc));
+    assert!(!leftover.permits_peer_ip(ts));
+}
+
 #[tokio::test]
 async fn router_routes_all_inference_and_catalog_endpoints_for_ollama_and_multishard_gguf_in_clustered_mode() {
     use axum::routing::{get, post};

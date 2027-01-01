@@ -195,7 +195,8 @@ if ($isAdmin) {
     $rules = @(
         @{ Name = 'Oflo Router LAN TCP 11434'; Proto = 'TCP'; Port = 11434 },
         @{ Name = 'Oflo Control LAN TCP 11435'; Proto = 'TCP'; Port = 11435 },
-        @{ Name = 'Oflo Discovery LAN UDP 11437'; Proto = 'UDP'; Port = 11437 }
+        @{ Name = 'Oflo Discovery LAN UDP 11437'; Proto = 'UDP'; Port = 11437 },
+        @{ Name = 'Oflo Cluster Control LAN TCP 11438'; Proto = 'TCP'; Port = 11438 }
     )
     foreach ($r in $rules) {
         $existingRule = Get-NetFirewallRule -DisplayName $r.Name -ErrorAction SilentlyContinue
@@ -208,5 +209,5 @@ if ($isAdmin) {
         }
     }
 } else {
-    Write-Host "Note: When running this PC as an Oflo GPU SERVER, run this script once as Administrator (or allow inbound TCP 11434/11435 and UDP 11437 on Private networks) so LAN Client PCs can connect."
+    Write-Host "Note: When running this PC as an Oflo GPU SERVER, run this script once as Administrator (or allow inbound TCP 11434/11435/11438 and UDP 11437 on Private networks) so LAN Client PCs can connect."
 }
