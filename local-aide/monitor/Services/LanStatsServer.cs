@@ -3325,7 +3325,11 @@ public sealed partial class LanStatsServer : IDisposable
                 using var probeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 probeCts.CancelAfter(TimeSpan.FromMilliseconds(1500));
                 using var resp = await _livenessHttp.GetAsync(url, probeCts.Token);
-                if (resp.IsSuccessStatusCode) return true;
+                if (resp.IsSuccessStatusCode)
+                {
+                    string body = await resp.Content.ReadAsStringAsync(probeCts.Token);
+                    return RouterHealthBodyLooksHealthy(body);
+                }
                 if (resp.StatusCode != HttpStatusCode.NotFound && resp.StatusCode != HttpStatusCode.MethodNotAllowed)
                     return false;
             }
@@ -3335,6 +3339,41 @@ public sealed partial class LanStatsServer : IDisposable
             }
         }
         return false;
+    }
+
+    internal static bool RouterHealthBodyLooksHealthy(string? body)
+    {
+        if (string.IsNullOrWhiteSpace(body))
+            return true;
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+                return true;
+            if (root.TryGetProperty("ok", out var okEl))
+            {
+                if (okEl.ValueKind == JsonValueKind.False) return false;
+                if (okEl.ValueKind == JsonValueKind.True) return true;
+            }
+            if (root.TryGetProperty("status", out var stEl) && stEl.ValueKind == JsonValueKind.String)
+            {
+                string st = (stEl.GetString() ?? "").Trim();
+                if (st.Equals("ok", StringComparison.OrdinalIgnoreCase) ||
+                    st.Equals("ready", StringComparison.OrdinalIgnoreCase))
+                    return true;
+                if (st.Equals("loading", StringComparison.OrdinalIgnoreCase) ||
+                    st.Equals("unavailable", StringComparison.OrdinalIgnoreCase) ||
+                    st.Equals("training_locked", StringComparison.OrdinalIgnoreCase) ||
+                    st.Equals("error", StringComparison.OrdinalIgnoreCase))
+                    return false;
+            }
+            return true;
+        }
+        catch
+        {
+            return true;
+        }
     }
 
     internal async Task<bool> RunInferenceWatchdogTickAsync(bool probeHealthy, CancellationToken ct = default)
@@ -3692,9 +3731,13 @@ public sealed partial class LanStatsServer : IDisposable
                 using var healthResp = await _http.GetAsync(RouterHealthUrlOverride, routerCts.Token);
                 if (healthResp.IsSuccessStatusCode)
                 {
-                    onlineNow = true;
-                    loadingNow = false;
-                    discoveredModels = await TryReadRouterV1ModelsAsync(ct);
+                    string healthBody = await healthResp.Content.ReadAsStringAsync(routerCts.Token);
+                    if (RouterHealthBodyLooksHealthy(healthBody))
+                    {
+                        onlineNow = true;
+                        loadingNow = false;
+                        discoveredModels = await TryReadRouterV1ModelsAsync(ct);
+                    }
                 }
                 else if (healthResp.StatusCode == HttpStatusCode.ServiceUnavailable)
                 {

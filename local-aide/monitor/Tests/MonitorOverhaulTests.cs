@@ -181,6 +181,112 @@ public sealed class MonitorOverhaulTests
         }
     }
 
+    [Fact]
+    public void TelemetryStore_ExcludesPluginOverheadAndHonorsCallerHarness()
+    {
+        var dir = CreateTempDir("tel-overhead-caller");
+        try
+        {
+            var store = new TelemetryStore(dir);
+            store.RecordStart(new TelemetryEvent
+            {
+                JobId = "live-1",
+                Slot = 0,
+                Caller = "",
+                CallerHarness = "cursor",
+                CallerChatId = "chat-1",
+                Mode = "files"
+            });
+            var live = store.BuildSnapshot("test", "localhost", true, new GpuInfo(), new List<OllamaModelInfo>());
+            var job = Assert.Single(live.ActiveJobs);
+            Assert.Equal("cursor", job.Caller);
+            Assert.Equal(1, job.Slot);
+
+            store.RecordFinish(new TelemetryEvent
+            {
+                Ts = DateTimeOffset.UtcNow.ToString("o"),
+                JobId = "real-1",
+                Mode = "files",
+                Status = "done",
+                SchemaVersion = 3,
+                NetCloudTokensSaved = 1200,
+                CacheHit = true
+            }, persistToDisk: true);
+            store.RecordFinish(new TelemetryEvent
+            {
+                Ts = DateTimeOffset.UtcNow.ToString("o"),
+                JobId = "overhead-1",
+                Mode = "project_guide",
+                Status = "done",
+                SchemaVersion = 3,
+                PluginOverhead = true,
+                NetCloudTokensSaved = 9999,
+                CacheHit = true
+            }, persistToDisk: true);
+
+            var snap = store.BuildSnapshot("test", "localhost", true, new GpuInfo(), new List<OllamaModelInfo>());
+            Assert.Equal(1200L, snap.TotalTokensSaved);
+            Assert.Equal(1, snap.CacheHits);
+            Assert.False(TelemetryStore.IsCountableForSavings(new TelemetryEvent
+            {
+                Mode = "routing",
+                Status = "done",
+                NetCloudTokensSaved = 500
+            }));
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void TelemetryStore_ReloadFromDisk_RetriesIncompleteTrailingLineAndConcurrentAppends()
+    {
+        var dir = CreateTempDir("tel-partial-line");
+        try
+        {
+            string telPath = Path.Combine(dir, "telemetry.jsonl");
+            var store = new TelemetryStore(dir);
+            File.WriteAllText(telPath, "{\"ts\":\"2026-12-20T10:00:00Z\",\"jobId\":\"p1\",\"mode\":\"files\",\"status\":\"done\",\"schemaVersion\":2,\"netCloudTokensSaved\":100}\n{\"ts\":\"2026-12-20T10:01:00Z\",\"jobId\":\"p2\"");
+            var snap1 = store.BuildSnapshot("test", "localhost", true, new GpuInfo(), new List<OllamaModelInfo>());
+            Assert.Equal(1, snap1.TotalCalls);
+            Assert.Equal(100L, snap1.TotalTokensSaved);
+
+            File.AppendAllText(telPath, ",\"mode\":\"files\",\"status\":\"done\",\"schemaVersion\":2,\"netCloudTokensSaved\":50}\n");
+            var snap2 = store.BuildSnapshot("test", "localhost", true, new GpuInfo(), new List<OllamaModelInfo>());
+            Assert.Equal(2, snap2.TotalCalls);
+            Assert.Equal(150L, snap2.TotalTokensSaved);
+
+            File.AppendAllText(telPath, "{\"ts\":\"2026-12-20T10:02:00Z\",\"jobId\":\"p3\",\"mode\":\"files\",\"status\":\"done\",\"schemaVersion\":2,\"netCloudTokensSaved\":25}\n");
+            store.RecordFinish(new TelemetryEvent
+            {
+                Ts = "2026-12-20T10:03:00Z",
+                JobId = "p4",
+                Mode = "files",
+                Status = "done",
+                SchemaVersion = 2,
+                NetCloudTokensSaved = 10
+            }, persistToDisk: true);
+            var snap3 = store.BuildSnapshot("test", "localhost", true, new GpuInfo(), new List<OllamaModelInfo>());
+            Assert.Equal(4, snap3.TotalCalls);
+            Assert.Equal(185L, snap3.TotalTokensSaved);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void RouterHealthBodyLooksHealthy_RejectsOkFalseAndLoadingStatus()
+    {
+        Assert.True(LanStatsServer.RouterHealthBodyLooksHealthy("{\"ok\":true,\"status\":\"ok\"}"));
+        Assert.False(LanStatsServer.RouterHealthBodyLooksHealthy("{\"ok\":false,\"status\":\"ok\"}"));
+        Assert.False(LanStatsServer.RouterHealthBodyLooksHealthy("{\"status\":\"loading\"}"));
+        Assert.True(LanStatsServer.RouterHealthBodyLooksHealthy("not-json"));
+    }
+
     // ── 2. Main PC Host-Mode pin & Tailscale fallback tests ─────────────────
 
     [Fact]

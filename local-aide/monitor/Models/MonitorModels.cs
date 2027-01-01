@@ -11,6 +11,7 @@ public sealed class TelemetryEvent
     [JsonPropertyName("slot")] public int Slot { get; set; }
     [JsonPropertyName("sourceHost")] public string SourceHost { get; set; } = "";
     [JsonPropertyName("caller")] public string Caller { get; set; } = "";
+    [JsonPropertyName("callerHarness")] public string CallerHarness { get; set; } = "";
     [JsonPropertyName("callerModel"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? CallerModel { get; set; }
     [JsonPropertyName("callerChatId"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? CallerChatId { get; set; }
     [JsonPropertyName("targetHost")] public string TargetHost { get; set; } = "";
@@ -31,6 +32,7 @@ public sealed class TelemetryEvent
     [JsonPropertyName("returnedCloudTokens"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public long? ReturnedCloudTokens { get; set; }
     [JsonPropertyName("netCloudTokensSaved"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public long? NetCloudTokensSaved { get; set; }
     [JsonPropertyName("synthetic")] public bool Synthetic { get; set; }
+    [JsonPropertyName("pluginOverhead")] public bool PluginOverhead { get; set; }
     [JsonPropertyName("resolvedInputPer1M"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public decimal? ResolvedInputPer1M { get; set; }
     [JsonPropertyName("resolvedOutputPer1M"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public decimal? ResolvedOutputPer1M { get; set; }
     [JsonPropertyName("resolvedCacheReadPer1M"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public decimal? ResolvedCacheReadPer1M { get; set; }

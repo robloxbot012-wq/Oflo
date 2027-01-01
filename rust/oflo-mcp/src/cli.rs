@@ -121,8 +121,20 @@ pub fn cmd_status() -> i32 {
     let router_health =
         http_get_json_fast(router_host, router_port, "/v1/health", 250, bearer);
 
+    let control_online = control_snapshot.is_some();
+    let router_healthy = router_health
+        .as_ref()
+        .and_then(|v| v.get("ok"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let ok = if conn_role.owns_local_inference() {
+        control_online && router_healthy
+    } else {
+        control_online
+    };
+
     let out = json!({
-        "ok": true,
+        "ok": ok,
         "version": env!("CARGO_PKG_VERSION"),
         "stateDir": store.state_dir(),
         "role": cfg.role,
@@ -133,8 +145,8 @@ pub fn cmd_status() -> i32 {
         "routing": cfg.routing,
         "activeModel": cfg.active_model.tag,
         "slots": cfg.slots.resolved_count,
-        "controlOnline": control_snapshot.is_some(),
-        "routerHealthy": router_health.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_bool).unwrap_or(false),
+        "controlOnline": control_online,
+        "routerHealthy": router_healthy,
         "controlSnapshot": control_snapshot,
         "routerHealth": router_health,
         "endpoints": endpoints.iter().map(|e| json!({
@@ -145,7 +157,7 @@ pub fn cmd_status() -> i32 {
         "discovery": report,
     });
     println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
-    0
+    if ok { 0 } else { 1 }
 }
 
 /// Pure-Rust native GGUF model manager CLI:
@@ -373,7 +385,7 @@ pub async fn cmd_update(args: &[String]) -> i32 {
     let store = OfloConfigStore::new(OfloConfigStore::default_state_dir(), None);
     let report = run_doctor(store.state_dir(), &store.load());
     let out = json!({
-        "ok": true,
+        "ok": report.ok,
         "checkOnly": check_only,
         "currentVersion": current,
         "engineStack": "native-rust-oflo-engine",
@@ -381,7 +393,7 @@ pub async fn cmd_update(args: &[String]) -> i32 {
         "message": format!("oflo-mcp v{current} is running the native Rust control plane stack."),
     });
     println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
-    0
+    if report.ok { 0 } else { 1 }
 }
 
 /// Core pure-Rust implementation of `oflo-mcp route [low|medium|aggressive] [--classify <json>]`.

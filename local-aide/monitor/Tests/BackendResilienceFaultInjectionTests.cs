@@ -572,7 +572,7 @@ public sealed class BackendResilienceFaultInjectionTests
 
             var realEvents = groundTruthUnique.Where(e => !e.Synthetic).ToList();
             int expectedTotalCalls = realEvents.Count;
-            int expectedCacheHits = realEvents.Count(e => e.CacheHit);
+            int expectedCacheHits = realEvents.Count(e => e.CacheHit && TelemetryStore.IsCountableForSavings(e));
             double expectedHitRate = expectedTotalCalls > 0
                 ? Math.Round((expectedCacheHits * 100.0) / expectedTotalCalls, 1)
                 : 0;
