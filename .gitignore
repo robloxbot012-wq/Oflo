@@ -38,11 +38,53 @@ server-mode/state/
 **/*.log
 .env
 .env.*
+!.env.example
+!.env.sample
+!.env.template
+!**/.env.example
+!**/.env.sample
+!**/.env.template
 jstack.local.json
 local-aide/engine/engine-config.json
 local-aide/engine/active-shards/
 local-aide/engine/active-shards.manifest.json
 server-mode/server-mode.local.json
+
+# Keys, tokens, and credential files
+*.pem
+*.key
+*.p12
+*.pfx
+*.p8
+*.snk
+*.jks
+*.keystore
+id_rsa
+id_dsa
+id_ecdsa
+id_ed25519
+credentials.json
+*-credentials.json
+service-account*.json
+service_account*.json
+secrets.json
+secrets/
+.secrets/
+.npmrc
+.pypirc
+.netrc
+.git-credentials
+.aws/credentials
+kubeconfig
+.kube/config
+
+# Oflo DPAPI / pairing secret stores (also ignored under **/state/)
+**/oflo-secrets.bin
+**/oflo-secrets.bin.bak
+**/monitor-secrets.bin
+**/monitor-secrets.bin.bak
+**/paired-clients.json
+**/paired-clients.json.bak
 
 # Python & virtual environments
 .venv/

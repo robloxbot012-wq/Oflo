@@ -23,3 +23,25 @@ tests
 docs
 *.md
 !README.md
+
+# Secrets, env files, keys, and credentials
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.p8
+id_rsa
+id_dsa
+id_ecdsa
+id_ed25519
+credentials.json
+*-credentials.json
+service-account*.json
+service_account*.json
+secrets.json
+.npmrc
+.pypirc
+.netrc
+.git-credentials
