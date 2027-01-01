@@ -1541,7 +1541,11 @@ public sealed class JStackWorkflowCoordinator : IDisposable
                         string originTitle = r.TryGetProperty("originChatTitle", out var otEl) ? (otEl.GetString() ?? "") : "";
                         string originId = r.TryGetProperty("originChatId", out var oiEl) ? (oiEl.GetString() ?? "") : "";
 
-                        string hhmmss = ts.Length >= 19 ? ts.Substring(11, 8) : "--:--:--";
+                        string hhmmss = "--:--:--";
+                        if (DateTimeOffset.TryParse(ts, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var parsedTs))
+                            hhmmss = parsedTs.ToLocalTime().ToString("HH:mm:ss", CultureInfo.InvariantCulture);
+                        else if (ts.Length >= 19)
+                            hhmmss = ts.Substring(11, 8);
                         string tier = cat switch
                         {
                             "lockout" => "LOCKOUT",

@@ -442,7 +442,7 @@ impl TelemetryStore {
             if countable {
                 total_avoided_usd += ev.avoided_cloud_usd.unwrap_or(0.0).max(0.0);
             }
-            if ev.cache_hit {
+            if ev.cache_hit && countable {
                 cache_hits += 1;
             }
             if saved > 0 {
@@ -722,5 +722,40 @@ mod a09_tests {
         let all = store.all_events();
         assert_eq!(all.len(), 3);
         assert!(all.iter().any(|e| e.job_id == "job-3"));
+    }
+
+    #[test]
+    fn cache_hit_rate_ignores_uncountable_error_events() {
+        let tmp = TempDir::new().unwrap();
+        let store = TelemetryStore::new(tmp.path(), None);
+        store.record_finish(
+            TelemetryEvent {
+                job_id: "ok-hit".into(),
+                ts: Utc::now().to_rfc3339(),
+                mode: "files".into(),
+                status: "done".into(),
+                cache_hit: true,
+                prompt_tokens: 100,
+                completion_tokens: 10,
+                ..TelemetryEvent::default()
+            },
+            false,
+        );
+        store.record_finish(
+            TelemetryEvent {
+                job_id: "err-hit".into(),
+                ts: Utc::now().to_rfc3339(),
+                mode: "files".into(),
+                status: "error".into(),
+                cache_hit: true,
+                prompt_tokens: 100,
+                completion_tokens: 10,
+                ..TelemetryEvent::default()
+            },
+            false,
+        );
+        let snap = store.build_snapshot("test", "localhost", true, GpuInfo::default(), Vec::new());
+        assert_eq!(snap.cache_hits, 1);
+        assert_eq!(snap.total_calls, 2);
     }
 }

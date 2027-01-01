@@ -111,7 +111,7 @@ public sealed class TelemetryStore
 
         long saved = ComputeNetCloudTokensSaved(ev);
         _totalTokensSaved += saved;
-        if (ev.CacheHit)
+        if (ev.CacheHit && IsCountableForSavings(ev))
             _realCacheHits++;
 
         if (saved > 0 && hasTs)
@@ -179,7 +179,7 @@ public sealed class TelemetryStore
                     JobId = ev.JobId,
                     Slot = ev.Slot > 0 ? ev.Slot : 1,
                     SourceHost = string.IsNullOrWhiteSpace(ev.SourceHost) ? Environment.MachineName : ev.SourceHost,
-                    Caller = (ev.Caller ?? "").Trim(),
+                    Caller = ResolveCaller(ev),
                     CallerModel = (ev.CallerModel ?? "").Trim(),
                     CallerChatId = (ev.CallerChatId ?? "").Trim(),
                     Mode = string.IsNullOrWhiteSpace(ev.Mode) ? "prompt" : ev.Mode,
@@ -191,7 +191,8 @@ public sealed class TelemetryStore
             job.LiveTps = Math.Max(0, Math.Round(ev.TokensPerSec, 1));
             if (!string.IsNullOrWhiteSpace(ev.Summary)) job.Summary = ev.Summary;
             if (ev.Slot > 0) job.Slot = ev.Slot;
-            if (!string.IsNullOrWhiteSpace(ev.Caller)) job.Caller = ev.Caller.Trim();
+            string tickCaller = ResolveCaller(ev);
+            if (!string.IsNullOrWhiteSpace(tickCaller)) job.Caller = tickCaller;
             if (!string.IsNullOrWhiteSpace(ev.CallerModel)) job.CallerModel = ev.CallerModel.Trim();
             if (!string.IsNullOrWhiteSpace(ev.CallerChatId)) job.CallerChatId = ev.CallerChatId.Trim();
         }
@@ -261,9 +262,9 @@ public sealed class TelemetryStore
             _activeJobs[ev.JobId] = new ActiveJob
             {
                 JobId = ev.JobId,
-                Slot = ev.Slot,
+                Slot = ev.Slot > 0 ? ev.Slot : 1,
                 SourceHost = string.IsNullOrWhiteSpace(ev.SourceHost) ? Environment.MachineName : ev.SourceHost,
-                Caller = (ev.Caller ?? "").Trim(),
+                Caller = ResolveCaller(ev),
                 CallerModel = (ev.CallerModel ?? "").Trim(),
                 CallerChatId = (ev.CallerChatId ?? "").Trim(),
                 Mode = string.IsNullOrWhiteSpace(ev.Mode) ? "prompt" : ev.Mode,
@@ -277,12 +278,18 @@ public sealed class TelemetryStore
     {
         if (string.IsNullOrWhiteSpace(ev.Ts)) ev.Ts = DateTimeOffset.UtcNow.ToString("o");
         if (string.IsNullOrWhiteSpace(ev.JobId)) ev.JobId = Guid.NewGuid().ToString("N")[..12];
+        if (string.IsNullOrWhiteSpace(ev.CallerHarness) && !string.IsNullOrWhiteSpace(ev.Caller))
+            ev.CallerHarness = ev.Caller;
+        if (string.IsNullOrWhiteSpace(ev.Caller) && !string.IsNullOrWhiteSpace(ev.CallerHarness))
+            ev.Caller = ev.CallerHarness;
         lock (_lock)
         {
             if (_activeJobs.TryGetValue(ev.JobId, out var prevJob))
             {
                 if (string.IsNullOrWhiteSpace(ev.Caller) && !string.IsNullOrWhiteSpace(prevJob.Caller))
                     ev.Caller = prevJob.Caller;
+                if (string.IsNullOrWhiteSpace(ev.CallerHarness) && !string.IsNullOrWhiteSpace(prevJob.Caller))
+                    ev.CallerHarness = prevJob.Caller;
                 if (string.IsNullOrWhiteSpace(ev.CallerModel) && !string.IsNullOrWhiteSpace(prevJob.CallerModel))
                     ev.CallerModel = prevJob.CallerModel;
                 if (string.IsNullOrWhiteSpace(ev.CallerChatId) && !string.IsNullOrWhiteSpace(prevJob.CallerChatId))
@@ -294,6 +301,11 @@ public sealed class TelemetryStore
             {
                 _pricingService.StampTelemetryEvent(ev);
             }
+            if (!IsCountableForSavings(ev))
+            {
+                ev.NetCloudTokensSaved = 0;
+                ev.AvoidedCloudUsd = 0m;
+            }
 
             var key = $"{ev.JobId}|{ev.Ts}|{ev.Mode}";
             if (_seenKeys.Add(key))
@@ -303,8 +315,9 @@ public sealed class TelemetryStore
                 {
                     try
                     {
+                        // Leave _lastTelemetryFileLen unchanged so ReloadFromDisk still
+                        // ingests concurrent appends written by other processes.
                         AppendLineUtf8NoBomWithRetry(_telemetryPath, JsonSerializer.Serialize(ev) + "\n");
-                        _lastTelemetryFileLen = new FileInfo(_telemetryPath).Length;
                     }
                     catch { }
                 }
@@ -339,10 +352,31 @@ public sealed class TelemetryStore
         return line.TrimStart('\uFEFF');
     }
 
+    private static readonly HashSet<string> NonCountableSavingsModes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "prompt-translator", "prompt_translator", "route", "routing", "triage-decision",
+        "classify", "calibration", "health-probe", "auto-route", "project_guide",
+        "project-guide", "graphify-enrich", "cues-enrich", "cues-sidecar",
+        "graphify-index", "session-track", "self-test", "bench", "eval-ab"
+    };
+
+    internal static string ResolveCaller(TelemetryEvent ev)
+    {
+        if (ev == null) return "";
+        if (!string.IsNullOrWhiteSpace(ev.CallerHarness)) return ev.CallerHarness.Trim();
+        return (ev.Caller ?? "").Trim();
+    }
+
     public static bool IsCountableForSavings(TelemetryEvent ev)
     {
         if (ev == null) return false;
-        if (ev.Synthetic) return false;
+        if (ev.Synthetic || ev.PluginOverhead) return false;
+        if (string.Equals((ev.Model ?? "").Trim(), "triage-direct", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        var mode = (ev.Mode ?? "").Trim();
+        if (NonCountableSavingsModes.Contains(mode))
+            return false;
 
         var status = (ev.Status ?? "done").Trim();
         if (string.IsNullOrEmpty(status)) return true;
@@ -352,6 +386,8 @@ public sealed class TelemetryStore
             status.Contains("fallback", StringComparison.OrdinalIgnoreCase) ||
             status.Contains("timeout", StringComparison.OrdinalIgnoreCase) ||
             status.Contains("cancel", StringComparison.OrdinalIgnoreCase) ||
+            status.Contains("escalat", StringComparison.OrdinalIgnoreCase) ||
+            status.Contains("oscillat", StringComparison.OrdinalIgnoreCase) ||
             status.Equals("stopped", StringComparison.OrdinalIgnoreCase) ||
             status.Equals("bypass", StringComparison.OrdinalIgnoreCase) ||
             status.Equals("skipped", StringComparison.OrdinalIgnoreCase))
@@ -407,45 +443,67 @@ public sealed class TelemetryStore
     {
         lock (_lock)
         {
-            if (File.Exists(_telemetryPath))
+            if (!File.Exists(_telemetryPath))
+                return;
+
+            try
             {
-                var len = new FileInfo(_telemetryPath).Length;
-                if (len != _lastTelemetryFileLen)
+                using var fs = new FileStream(_telemetryPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                long len = fs.Length;
+                if (len == _lastTelemetryFileLen)
+                    return;
+
+                if (_lastTelemetryFileLen < 0 || len < _lastTelemetryFileLen)
                 {
-                    long prevLen = _lastTelemetryFileLen;
-                    bool incremental = len > prevLen && prevLen > 0;
-                    if (!incremental && len < prevLen)
-                    {
-                        ResetAggregatesLocked();
-                    }
-                    _lastTelemetryFileLen = len;
-                    try
-                    {
-                        using var fs = new FileStream(_telemetryPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                        if (incremental)
-                            fs.Seek(prevLen, SeekOrigin.Begin);
-                        using var sr = new StreamReader(fs, Utf8NoBom, detectEncodingFromByteOrderMarks: !incremental);
-                        string? rawLine;
-                        while ((rawLine = sr.ReadLine()) != null)
-                        {
-                            var line = StripUtf8Bom(rawLine).Trim();
-                            if (string.IsNullOrWhiteSpace(line)) continue;
-                            try
-                            {
-                                var ev = JsonSerializer.Deserialize<TelemetryEvent>(line);
-                                if (ev == null) continue;
-                                var key = $"{ev.JobId}|{ev.Ts}|{ev.Mode}";
-                                if (_seenKeys.Add(key)) IngestEventLocked(ev);
-                            }
-                            catch { }
-                        }
-                    }
-                    catch { }
+                    ResetAggregatesLocked();
+                    _lastTelemetryFileLen = 0;
                 }
+
+                fs.Seek(_lastTelemetryFileLen, SeekOrigin.Begin);
+                using var ms = new MemoryStream();
+                fs.CopyTo(ms);
+                byte[] buf = ms.ToArray();
+                int offset = 0;
+                if (_lastTelemetryFileLen == 0 && buf.Length >= 3 && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF)
+                    offset = 3;
+
+                int lineStart = offset;
+                for (int i = offset; i < buf.Length; i++)
+                {
+                    if (buf[i] != (byte)'\n')
+                        continue;
+
+                    int lineLen = i - lineStart;
+                    if (lineLen > 0 && buf[lineStart + lineLen - 1] == (byte)'\r')
+                        lineLen--;
+                    IngestTelemetryLineLocked(Utf8NoBom.GetString(buf, lineStart, lineLen));
+                    lineStart = i + 1;
+                }
+
+                // Incomplete trailing line without '\n' stays unread until the writer finishes it.
+                _lastTelemetryFileLen = _lastTelemetryFileLen + lineStart;
+            }
+            catch
+            {
+                // Keep the previous offset so the next poll retries the same unread bytes.
             }
 
             // Only real measured telemetry.jsonl records are loaded (never estimated bytes/4 usage.log backfill)
         }
+    }
+
+    private void IngestTelemetryLineLocked(string rawLine)
+    {
+        var line = StripUtf8Bom(rawLine).Trim();
+        if (string.IsNullOrWhiteSpace(line)) return;
+        try
+        {
+            var ev = JsonSerializer.Deserialize<TelemetryEvent>(line);
+            if (ev == null) return;
+            var key = $"{ev.JobId}|{ev.Ts}|{ev.Mode}";
+            if (_seenKeys.Add(key)) IngestEventLocked(ev);
+        }
+        catch { }
     }
 
     private int ResolveConfiguredMaxSlots()
