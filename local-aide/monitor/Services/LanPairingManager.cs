@@ -615,7 +615,7 @@ public sealed class LanPairingManager
 
         var cfg = _configStore.Load();
         var (cfgAllowLl, ethOnly, wifiOnly) = LanDiscoveryService.ResolveLinkPolicy(cfg);
-        bool allowLl = !wifiOnly && (LanAddressPolicy.IsApipaLinkLocal(clientIp) || cfgAllowLl);
+        bool allowLl = !wifiOnly && cfgAllowLl;
         string matched = LanDiscoveryService.SelectMatchingLocalLanIp(
             clientIp,
             allowWiredLinkLocal: allowLl,

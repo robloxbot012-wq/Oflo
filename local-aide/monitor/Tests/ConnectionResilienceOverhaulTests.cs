@@ -26,6 +26,8 @@ public sealed class ConnectionResilienceOverhaulTests
         Assert.Equal((ClusterLinkClass.Unknown, true), LanAddressPolicy.ClassifyAdapterLinkClass(NetworkInterfaceType.Ethernet, "VMware Virtual Ethernet Adapter", "VMnet8"));
         Assert.Equal((ClusterLinkClass.Unknown, true), LanAddressPolicy.ClassifyAdapterLinkClass(NetworkInterfaceType.Ethernet, "Hyper-V Virtual Ethernet Adapter", "vEthernet (WSL)"));
         Assert.Equal((ClusterLinkClass.Unknown, true), LanAddressPolicy.ClassifyAdapterLinkClass(NetworkInterfaceType.Ethernet, "Bluetooth Device (Personal Area Network)", "Bluetooth"));
+        Assert.Equal((ClusterLinkClass.Unknown, true), LanAddressPolicy.ClassifyAdapterLinkClass(NetworkInterfaceType.Ethernet, "Docker Desktop NAT Adapter", "docker0"));
+        Assert.Equal((ClusterLinkClass.Unknown, true), LanAddressPolicy.ClassifyAdapterLinkClass(NetworkInterfaceType.Ethernet, "Npcap Loopback Adapter", "Npcap"));
 
         Assert.Equal((ClusterLinkClass.Wifi, false), LanAddressPolicy.ClassifyAdapterLinkClass(NetworkInterfaceType.Wireless80211, "Intel(R) Wi-Fi 6E AX211 160MHz", "Wi-Fi"));
         Assert.Equal((ClusterLinkClass.WiredEthernet, false), LanAddressPolicy.ClassifyAdapterLinkClass(NetworkInterfaceType.GigabitEthernet, "Realtek Gaming 2.5GbE Family Controller", "Ethernet"));

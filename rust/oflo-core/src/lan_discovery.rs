@@ -191,7 +191,10 @@ pub fn encode_cluster_beacon_datagram(
 ) -> Option<Vec<u8>> {
     let mut val = serde_json::to_value(pkt).ok()?;
     if let Some(obj) = val.as_object_mut() {
-        obj.insert("clusterCapable".to_string(), serde_json::json!(cluster_capable));
+        obj.insert(
+            "clusterCapable".to_string(),
+            serde_json::json!(cluster_capable),
+        );
         if let Some(port) = cluster_port.filter(|&p| p > 0) {
             obj.insert("clusterPort".to_string(), serde_json::json!(port));
         }
@@ -205,6 +208,24 @@ pub fn encode_cluster_beacon_datagram(
 #[derive(Deserialize)]
 struct ProbeMsg<'a> {
     proto: &'a str,
+}
+
+fn local_has_wired_link_local() -> bool {
+    lan_policy::get_local_cluster_interfaces(ClusterTransportMode::Auto, None)
+        .iter()
+        .any(|c| c.is_link_local && c.iface.link_class == LinkClass::WiredEthernet)
+}
+
+fn discovered_host_is_self(host: &DiscoveredLanHost) -> bool {
+    let Ok(ip) = host.lan_ip.parse::<IpAddr>() else {
+        return false;
+    };
+    if lan_policy::is_loopback(ip) {
+        return true;
+    }
+    lan_policy::get_local_cluster_interfaces(ClusterTransportMode::Auto, None)
+        .iter()
+        .any(|c| IpAddr::V4(c.iface.address) == lan_policy::normalize_ip(ip))
 }
 
 fn has_probe_protocol(datagram: &[u8]) -> bool {
@@ -265,7 +286,10 @@ impl LanDiscoveryService {
         self.port
     }
 
-    pub fn get_discovered_hosts(&self, now_override: Option<DateTime<Utc>>) -> Vec<DiscoveredLanHost> {
+    pub fn get_discovered_hosts(
+        &self,
+        now_override: Option<DateTime<Utc>>,
+    ) -> Vec<DiscoveredLanHost> {
         let now = now_override.unwrap_or_else(Utc::now);
         let cutoff = now - Duration::seconds(HOST_EXPIRY_SECS);
         let mut guard = self.discovered.lock().unwrap_or_else(|e| e.into_inner());
@@ -274,14 +298,23 @@ impl LanDiscoveryService {
         list.sort_by(|a, b| {
             b.pairing_open
                 .cmp(&a.pairing_open)
-                .then_with(|| a.host_name.to_ascii_lowercase().cmp(&b.host_name.to_ascii_lowercase()))
+                .then_with(|| {
+                    a.host_name
+                        .to_ascii_lowercase()
+                        .cmp(&b.host_name.to_ascii_lowercase())
+                })
                 .then_with(|| a.lan_ip.cmp(&b.lan_ip))
         });
         list
     }
 
     pub fn stop_host_beacon(&self) {
-        if let Some(tx) = self.host_stop.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(tx) = self
+            .host_stop
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             let _ = tx.send(true);
         }
     }
@@ -324,6 +357,54 @@ impl LanDiscoveryService {
         let mut handles = Vec::new();
         let window = timeout.max(std::time::Duration::from_millis(250));
 
+        // Passive :11437 listener catches periodic host broadcasts that never reply
+        // to our ephemeral-port probes (C# ScanAsync already does this).
+        {
+            let discovered = Arc::clone(&self.discovered);
+            let port = self.port;
+            handles.push(tokio::spawn(async move {
+                let Ok(sock) = bind_shared_udp_listener(port) else {
+                    return;
+                };
+                let deadline = tokio::time::Instant::now() + window;
+                let mut buf = [0u8; MAX_DATAGRAM_BYTES];
+                loop {
+                    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    match tokio::time::timeout(rem, sock.recv_from(&mut buf)).await {
+                        Ok(Ok((len, peer))) => {
+                            let rx_class = if allow_ll
+                                && lan_policy::is_rfc3927_link_local(peer.ip())
+                                && local_has_wired_link_local()
+                            {
+                                LinkClass::WiredEthernet
+                            } else {
+                                LinkClass::Unknown
+                            };
+                            if let Some(host) = try_parse_beacon_datagram_with_policy(
+                                &buf[..len],
+                                peer.ip(),
+                                Utc::now(),
+                                false,
+                                allow_ll,
+                                rx_class,
+                            ) {
+                                if discovered_host_is_self(&host) {
+                                    continue;
+                                }
+                                if let Ok(mut g) = discovered.lock() {
+                                    g.insert(host.lan_ip.clone(), host);
+                                }
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+            }));
+        }
+
         for ciface in cluster_ifaces {
             let iface = ciface.iface;
             let discovered = Arc::clone(&self.discovered);
@@ -340,7 +421,10 @@ impl LanDiscoveryService {
                     && iface.broadcast != Ipv4Addr::BROADCAST
                 {
                     let _ = sock
-                        .send_to(&payload, SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), port))
+                        .send_to(
+                            &payload,
+                            SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), port),
+                        )
                         .await;
                 }
                 for hint in hints.iter().take(16) {
@@ -366,6 +450,9 @@ impl LanDiscoveryService {
                                 allow_ll,
                                 iface.link_class,
                             ) {
+                                if discovered_host_is_self(&host) {
+                                    continue;
+                                }
                                 if let Ok(mut g) = discovered.lock() {
                                     g.insert(host.lan_ip.clone(), host);
                                 }
@@ -529,6 +616,11 @@ impl LanDiscoveryService {
                                         allow_ll,
                                     );
                                     if probe_ok {
+                                        if lan_policy::is_rfc3927_link_local(peer_ip)
+                                            && !local_has_wired_link_local()
+                                        {
+                                            continue;
+                                        }
                                         let ifaces = lan_policy::get_local_cluster_interfaces(mode, pref_nic.as_deref());
                                         if let Some(chosen) = lan_policy::select_matching_local_cluster_iface_from(
                                             &ifaces,
@@ -606,13 +698,9 @@ mod cluster_beacon_tests {
             slots: 4,
             pairing_open: true,
         };
-        let bytes = encode_cluster_beacon_datagram(
-            &base_pkt,
-            true,
-            Some(11438),
-            LinkClass::WiredEthernet,
-        )
-        .unwrap();
+        let bytes =
+            encode_cluster_beacon_datagram(&base_pkt, true, Some(11438), LinkClass::WiredEthernet)
+                .unwrap();
 
         let ll_sender: IpAddr = "169.254.10.1".parse().unwrap();
         let ts_sender: IpAddr = "100.64.0.1".parse().unwrap();
@@ -665,6 +753,37 @@ mod cluster_beacon_tests {
     }
 
     #[test]
+    fn discovered_host_is_self_rejects_loopback_and_local_addresses() {
+        let loopback = DiscoveredLanHost {
+            host_name: "self".into(),
+            lan_ip: "127.0.0.1".into(),
+            router_port: 11434,
+            monitor_port: 11435,
+            gpu_name: String::new(),
+            vram_total_mb: 0,
+            active_model: String::new(),
+            slots: 1,
+            pairing_open: false,
+            last_seen_utc: Utc::now(),
+            cluster_capable: false,
+            cluster_port: None,
+            link_class: None,
+        };
+        assert!(discovered_host_is_self(&loopback));
+
+        let remote = DiscoveredLanHost {
+            lan_ip: "192.168.50.10".into(),
+            ..loopback.clone()
+        };
+        // Remote RFC1918 is self only when this machine actually owns that address.
+        let owns_remote =
+            lan_policy::get_local_cluster_interfaces(ClusterTransportMode::Auto, None)
+                .iter()
+                .any(|c| c.iface.address.to_string() == remote.lan_ip);
+        assert_eq!(discovered_host_is_self(&remote), owns_remote);
+    }
+
+    #[test]
     fn probe_validator_allows_wired_link_local_when_enabled_and_blocks_tailscale_public() {
         let probe = format!(r#"{{"proto":"{PROBE_PROTOCOL}"}}"#).into_bytes();
         let ll: IpAddr = "169.254.42.10".parse().unwrap();
@@ -675,7 +794,11 @@ mod cluster_beacon_tests {
         assert!(is_valid_probe_datagram(&probe, rfc, false));
         assert!(!is_valid_probe_datagram(&probe, ll, false));
         assert!(is_valid_probe_datagram_with_policy(&probe, ll, false, true));
-        assert!(!is_valid_probe_datagram_with_policy(&probe, ts, false, true));
-        assert!(!is_valid_probe_datagram_with_policy(&probe, pub_ip, false, true));
+        assert!(!is_valid_probe_datagram_with_policy(
+            &probe, ts, false, true
+        ));
+        assert!(!is_valid_probe_datagram_with_policy(
+            &probe, pub_ip, false, true
+        ));
     }
 }
