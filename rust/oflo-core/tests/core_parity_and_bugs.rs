@@ -727,6 +727,7 @@ fn dpapi_round_trip_encrypts_all_secrets() {
 
     dpapi::save_secrets_file(&sec_path, &secrets).expect("DPAPI save");
     let raw_cipher = fs::read(&sec_path).unwrap();
+    assert!(!raw_cipher.is_empty());
     // On Windows DPAPI ciphertext must NOT contain raw plaintext secret strings
     #[cfg(windows)]
     {

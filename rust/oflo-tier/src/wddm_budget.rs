@@ -1724,7 +1724,10 @@ mod tests {
             return;
         };
         let sample = guard.last_sample().expect("sample").clone();
-
+        if sample.dedicated_vram_bytes == 0 {
+            // Gracefully skip on headless VMs exposing only Microsoft Basic Render Driver (0 MiB dedicated VRAM).
+            return;
+        }
         assert!(sample.dedicated_vram_bytes > 0);
         assert!(
             sample.local_budget_bytes > 0,
