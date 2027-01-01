@@ -536,6 +536,12 @@ class ClusterControlClient:
                     raise
                 except urllib.error.HTTPError as exc:
                     status = int(exc.code)
+                    # urllib raises HTTPError for 304; conditional GETs treat it as success.
+                    if status == 304:
+                        resp_headers = {str(k): str(v) for k, v in (exc.headers.items() if exc.headers else [])}
+                        self._circuit_breaker.record_success()
+                        settled = True
+                        return status, resp_headers, b""
                     err_body = b""
                     try:
                         err_body = exc.read()

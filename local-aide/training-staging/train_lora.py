@@ -272,11 +272,28 @@ def load_config(path: Path) -> Dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
+_WIN_ENV_VAR_RE = re.compile(r"%([^%]+)%")
+_WIN_DRIVE_RE = re.compile(r"^([A-Za-z]):[\\/]")
+
+
 def expand_config_path(raw: Any) -> str:
     """Expand environment variables like %USERPROFILE% and ~ in config paths."""
     s = str(raw or "").strip()
     if not s:
         return ""
+
+    def _replace_win_var(match: re.Match[str]) -> str:
+        key = match.group(1)
+        if key in os.environ:
+            return os.environ[key]
+        if key.upper() == "USERPROFILE":
+            home = os.environ.get("HOME") or os.path.expanduser("~")
+            if home and home != "~":
+                return home
+        return match.group(0)
+
+    # os.path.expandvars leaves %VAR% untouched on POSIX; config paths are Windows-style.
+    s = _WIN_ENV_VAR_RE.sub(_replace_win_var, s)
     s = os.path.expandvars(s)
     if s.startswith("~"):
         s = os.path.expanduser(s)
@@ -289,8 +306,16 @@ def safe_status_path(raw: Any, fallback: Optional[Path] = None) -> Path:
     expanded = expand_config_path(raw)
     if not expanded:
         return fb
-    p = Path(expanded)
     try:
+        win_drive = _WIN_DRIVE_RE.match(expanded)
+        if win_drive:
+            if os.name != "nt":
+                return fb
+            root = Path(win_drive.group(1).upper() + ":\\")
+            if not root.exists():
+                return fb
+            return Path(expanded)
+        p = Path(expanded)
         if p.drive:
             root = Path(p.drive + "\\")
             if not root.exists():
