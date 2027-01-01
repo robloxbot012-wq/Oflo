@@ -661,6 +661,25 @@ enum StreamChatError {
     Retryable(String),
 }
 
+/// HTTP 408/429 are retryable even though they are 4xx: the request timed out
+/// or the router is saturated, so failing over or retrying can succeed.
+fn classify_http_status_error(status: reqwest::StatusCode, msg: String) -> StreamChatError {
+    if status.is_server_error()
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+    {
+        StreamChatError::Retryable(msg)
+    } else if status.is_client_error() {
+        StreamChatError::ClientError(msg)
+    } else {
+        StreamChatError::Retryable(msg)
+    }
+}
+
+/// Extra attempts against the same endpoint after a retryable failure.
+/// Single-host setups (LOCAL_AIDE_URL, standalone loopback) otherwise never retry.
+const SAME_ENDPOINT_RETRIES: usize = 2;
+
 pub struct LocalLlmClient {
     store: Arc<OfloConfigStore>,
     telemetry: Arc<TelemetryEmitter>,
@@ -1068,16 +1087,17 @@ impl LocalLlmClient {
         let mut hit_client_error = false;
         let mut had_retryable_failure = false;
 
-        for (idx, ep) in candidates.iter().enumerate() {
+        'endpoints: for (idx, ep) in candidates.iter().enumerate() {
+            for retry in 0..=SAME_ENDPOINT_RETRIES {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 last_err = format!("shared timeout ({}ms) exhausted", total_timeout.as_millis());
                 had_retryable_failure = true;
-                break;
+                break 'endpoints;
             };
             if remaining.is_zero() {
                 last_err = format!("shared timeout ({}ms) exhausted", total_timeout.as_millis());
                 had_retryable_failure = true;
-                break;
+                break 'endpoints;
             }
             chosen_ep = (*ep).clone();
             match self
@@ -1176,24 +1196,27 @@ impl LocalLlmClient {
                 Err(StreamChatError::ClientError(e)) => {
                     last_err = e;
                     hit_client_error = true;
-                    break;
+                    break 'endpoints;
                 }
                 Err(StreamChatError::Retryable(e)) => {
                     last_err = e;
                     had_retryable_failure = true;
-                    if idx + 1 < candidates.len() {
-                        let backoff = jittered_backoff(&job_id, idx);
+                    let more_same = retry < SAME_ENDPOINT_RETRIES;
+                    let more_hosts = idx + 1 < candidates.len();
+                    if more_same || more_hosts {
+                        let backoff = jittered_backoff(&job_id, idx + retry);
                         if let Some(rem) = deadline.checked_duration_since(Instant::now()) {
                             if rem > backoff {
                                 tokio::time::sleep(backoff).await;
                             } else {
-                                break;
+                                break 'endpoints;
                             }
                         } else {
-                            break;
+                            break 'endpoints;
                         }
                     }
                 }
+            }
             }
         }
 
@@ -1305,10 +1328,7 @@ impl LocalLlmClient {
             let err_body = resp.text().await.unwrap_or_default();
             let snippet: String = err_body.chars().take(240).collect();
             let msg = format!("HTTP {} {}", status.as_u16(), snippet);
-            if status.is_client_error() {
-                return Err(StreamChatError::ClientError(msg));
-            }
-            return Err(StreamChatError::Retryable(msg));
+            return Err(classify_http_status_error(status, msg));
         }
 
         let mut content = String::new();
@@ -1503,4 +1523,38 @@ struct StreamChatResult {
     measured_tps: f64,
     slot: i32,
     router_cache_hit: bool,
+}
+
+#[cfg(test)]
+mod timeout_retry_tests {
+    use super::*;
+
+    #[test]
+    fn http_408_and_429_are_retryable() {
+        match classify_http_status_error(reqwest::StatusCode::REQUEST_TIMEOUT, "HTTP 408".into()) {
+            StreamChatError::Retryable(_) => {}
+            StreamChatError::ClientError(_) => panic!("HTTP 408 must be retryable"),
+        }
+        match classify_http_status_error(reqwest::StatusCode::TOO_MANY_REQUESTS, "HTTP 429".into()) {
+            StreamChatError::Retryable(_) => {}
+            StreamChatError::ClientError(_) => panic!("HTTP 429 must be retryable"),
+        }
+    }
+
+    #[test]
+    fn http_400_is_not_retryable() {
+        match classify_http_status_error(reqwest::StatusCode::BAD_REQUEST, "HTTP 400".into()) {
+            StreamChatError::ClientError(_) => {}
+            StreamChatError::Retryable(_) => panic!("HTTP 400 must stop without retry"),
+        }
+    }
+
+    #[test]
+    fn http_503_is_retryable() {
+        match classify_http_status_error(reqwest::StatusCode::SERVICE_UNAVAILABLE, "HTTP 503".into())
+        {
+            StreamChatError::Retryable(_) => {}
+            StreamChatError::ClientError(_) => panic!("HTTP 503 must be retryable"),
+        }
+    }
 }

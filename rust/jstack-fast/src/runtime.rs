@@ -12,7 +12,9 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::sync::{Mutex, OnceLock};
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const OPTOUT_TTL_MS: i64 = 2 * 60 * 60 * 1000;
@@ -667,6 +669,20 @@ fn parse_http_url(url: &str) -> Option<(String, u16)> {
     Some((host, port))
 }
 
+/// Resolve *host* without letting `getaddrinfo` hang the hook past *timeout*.
+fn resolve_socket_addrs_timeout(host: &str, port: u16, timeout: Duration) -> Option<Vec<SocketAddr>> {
+    let host_owned = host.to_string();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let resolved = (host_owned.as_str(), port)
+            .to_socket_addrs()
+            .ok()
+            .map(|iter| iter.collect::<Vec<_>>());
+        let _ = tx.send(resolved);
+    });
+    rx.recv_timeout(timeout).ok().flatten()
+}
+
 pub fn http_get_json_fast_timeouts(
     host: &str,
     port: u16,
@@ -681,7 +697,7 @@ pub fn http_get_json_fast_timeouts(
     let mut stream = if let Ok(ip) = trimmed_host.parse::<IpAddr>() {
         TcpStream::connect_timeout(&SocketAddr::new(ip, port), connect_dur).ok()?
     } else {
-        let mut addrs: Vec<SocketAddr> = (trimmed_host, port).to_socket_addrs().ok()?.collect();
+        let mut addrs = resolve_socket_addrs_timeout(trimmed_host, port, connect_dur)?;
         // Prefer IPv4 addresses first so Windows `localhost` tries 127.0.0.1 before [::1]
         addrs.sort_by_key(|a| if a.is_ipv4() { 0u8 } else { 1u8 });
         let mut connected = None;
@@ -1924,6 +1940,12 @@ mod tests {
         let v_host = http_get_json_fast_timeouts("localhost", port, "/ping", 150, 150, None);
         assert_eq!(v_host.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_bool), Some(true));
         let _ = handle.join();
+
+        let resolved = resolve_socket_addrs_timeout("localhost", port, Duration::from_millis(500));
+        assert!(
+            resolved.as_ref().is_some_and(|addrs| !addrs.is_empty()),
+            "localhost DNS must resolve inside the probe timeout"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

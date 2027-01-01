@@ -4655,6 +4655,17 @@ def _batch_needs_llm_flag(batch: list[Path]) -> bool:
     return _has_non_code([p for p in batch if p.exists()])
 
 
+def _rebuild_timeout_seconds(default: int = 600) -> int:
+    """Parse GRAPHIFY_REBUILD_TIMEOUT; invalid values fall back to *default*."""
+    raw = os.environ.get("GRAPHIFY_REBUILD_TIMEOUT", str(default)).strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return default
+
+
 @contextlib.contextmanager
 def _rebuild_timeout():
     """Bound one watch-loop rebuild by GRAPHIFY_REBUILD_TIMEOUT seconds (0 disables).
@@ -4663,7 +4674,7 @@ def _rebuild_timeout():
     exists; elsewhere (Windows) a timer thread kills the pool workers and exits
     the process, since nothing can interrupt the main thread (#2173).
     """
-    timeout = int(os.environ.get("GRAPHIFY_REBUILD_TIMEOUT", "600"))
+    timeout = _rebuild_timeout_seconds()
     if timeout <= 0:
         yield
         return

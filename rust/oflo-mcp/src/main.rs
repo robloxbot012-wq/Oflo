@@ -2596,6 +2596,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn single_endpoint_retries_retryable_503_then_succeeds() {
+        use axum::http::StatusCode;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let h = Arc::clone(&hits_c);
+                async move {
+                    let n = h.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n < 3 {
+                        (StatusCode::SERVICE_UNAVAILABLE, "loading".to_string())
+                    } else {
+                        (
+                            StatusCode::OK,
+                            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"retried-ok\"}}]}\n\ndata: [DONE]\n\n".to_string(),
+                        )
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let store = Arc::new(OfloConfigStore::new(&state_dir, None));
+        let cfg = OfloConfig {
+            role: OfloRole::Client,
+            lan_host: Some(
+                build_lan_host_binding("127.0.0.1", "RETRY", addr.port(), addr.port()).unwrap(),
+            ),
+            ..Default::default()
+        };
+        store.save(cfg, false).unwrap();
+        let pricing = Arc::new(ModelPricingService::new(&state_dir));
+        let telemetry = Arc::new(TelemetryEmitter::new(Arc::clone(&store), pricing));
+        let llm = LocalLlmClient::new(store, telemetry);
+        let res = llm
+            .run(LlmRequest {
+                mode: "prompt".into(),
+                prompt: "retry please".into(),
+                system_prompt: String::new(),
+                files: Vec::new(),
+                summary: "same-endpoint retry".into(),
+                workspace_hint: tmp.path().to_string_lossy().into_owned(),
+                num_predict: 32,
+                timeout_ms: 5_000,
+            })
+            .await;
+        assert!(!res.is_error, "unexpected error: {}", res.text);
+        assert_eq!(res.text, "retried-ok");
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        srv.abort();
+    }
+
+    #[tokio::test]
     async fn a07_06_honest_telemetry_on_repomap_apply_patch_edit_file_and_test_fix_loop_errors() {
         // Mock LLM that always returns invalid JSON so edit_file & test_fix_loop fail post-validation
         let app = Router::new().route(

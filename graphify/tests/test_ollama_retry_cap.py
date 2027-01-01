@@ -70,3 +70,66 @@ def test_api_timeout_is_passed_to_client(monkeypatch):
     llm._call_openai_compat("http://localhost:11434/v1", "ollama", "m",
                             "def f(): pass", backend="ollama")
     assert captured.get("timeout") == 180.0
+
+
+def test_call_llm_ollama_defaults_to_zero_sdk_retries(monkeypatch):
+    """Labeling/dedup (_call_llm) must use the same Ollama retry cap as extract."""
+    import sys
+    import types
+
+    captured: dict = {}
+
+    class _FakeOpenAI:
+        def __init__(self, *_, **kwargs):
+            captured.update(kwargs)
+            self.chat = self
+            self.completions = self
+
+        def create(self, **_):
+            msg = types.SimpleNamespace(content="ok")
+            choice = types.SimpleNamespace(message=msg, finish_reason="stop")
+            usage = types.SimpleNamespace(prompt_tokens=1, completion_tokens=1)
+            return types.SimpleNamespace(choices=[choice], usage=usage)
+
+        def post(self, *_, **__):
+            raise RuntimeError("native path unused in this retry-cap test")
+
+    fake_module = types.ModuleType("openai")
+    fake_module.OpenAI = _FakeOpenAI
+    fake_module.APIStatusError = type("APIStatusError", (Exception,), {})
+    monkeypatch.setitem(sys.modules, "openai", fake_module)
+    monkeypatch.setattr(llm, "_get_backend_api_key", lambda _b: "ollama")
+    monkeypatch.setattr(llm, "_call_ollama_native", lambda *_, **__: None)
+    monkeypatch.delenv("GRAPHIFY_MAX_RETRIES", raising=False)
+
+    assert llm._call_llm("label this", backend="ollama") == "ok"
+    assert captured.get("max_retries") == 0
+
+
+def test_call_llm_ollama_honors_explicit_max_retries(monkeypatch):
+    import sys
+    import types
+
+    captured: dict = {}
+
+    class _FakeOpenAI:
+        def __init__(self, *_, **kwargs):
+            captured.update(kwargs)
+            self.chat = self
+            self.completions = self
+
+        def create(self, **_):
+            msg = types.SimpleNamespace(content="ok")
+            choice = types.SimpleNamespace(message=msg, finish_reason="stop")
+            usage = types.SimpleNamespace(prompt_tokens=1, completion_tokens=1)
+            return types.SimpleNamespace(choices=[choice], usage=usage)
+
+    fake_module = types.ModuleType("openai")
+    fake_module.OpenAI = _FakeOpenAI
+    monkeypatch.setitem(sys.modules, "openai", fake_module)
+    monkeypatch.setattr(llm, "_get_backend_api_key", lambda _b: "ollama")
+    monkeypatch.setattr(llm, "_call_ollama_native", lambda *_, **__: None)
+    monkeypatch.setenv("GRAPHIFY_MAX_RETRIES", "3")
+
+    assert llm._call_llm("label this", backend="ollama") == "ok"
+    assert captured.get("max_retries") == 3

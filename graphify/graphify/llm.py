@@ -494,6 +494,20 @@ def _resolve_api_timeout(default: float = 600.0) -> float:
     return default
 
 
+def _sdk_max_retries_for_backend(backend: str) -> int:
+    """SDK retry budget for one backend.
+
+    Local Ollama does not rate-limit, and a wedged server will not recover by
+    retrying, so the default is 0 retries and GRAPHIFY_API_TIMEOUT is the
+    wall-clock bound (#1686). An explicit GRAPHIFY_MAX_RETRIES still wins.
+    Cloud backends keep the higher default so 429s can wait out the window.
+    """
+    retries = _resolve_max_retries()
+    if backend == "ollama" and not os.environ.get("GRAPHIFY_MAX_RETRIES", "").strip():
+        return 0
+    return retries
+
+
 def _resolve_max_retries(default: int = 6) -> int:
     """How many times the provider SDK retries a transient error (notably HTTP 429
     rate limits) before giving up. The OpenAI/Anthropic/Azure SDKs already back off
@@ -1692,9 +1706,7 @@ def _call_openai_compat(
     # to 0 SDK retries so --api-timeout is the hard wall-clock bound and a hung
     # request fails fast into the chunk-level retry/skip. An explicit
     # GRAPHIFY_MAX_RETRIES still wins for users who want it.
-    _retries = _resolve_max_retries()
-    if backend == "ollama" and not os.environ.get("GRAPHIFY_MAX_RETRIES", "").strip():
-        _retries = 0
+    _retries = _sdk_max_retries_for_backend(backend)
     client = OpenAI(api_key=api_key, base_url=base_url, timeout=_resolve_api_timeout(),
                     max_retries=_retries,
                     **({"default_headers": extra_headers} if extra_headers else {}))
@@ -3552,7 +3564,8 @@ def _call_llm(
     except ImportError as exc:
         raise ImportError(_backend_pkg_hint("openai", "openai")) from exc
     _headers = _provider_extra_headers(cfg.get("extra_headers"), backend)
-    client = OpenAI(api_key=key, base_url=cfg["base_url"], timeout=_resolve_api_timeout(), max_retries=_resolve_max_retries(),
+    client = OpenAI(api_key=key, base_url=cfg["base_url"], timeout=_resolve_api_timeout(),
+                    max_retries=_sdk_max_retries_for_backend(backend),
                     **({"default_headers": _headers} if _headers else {}))
     kwargs: dict = {
         "model": mdl,
