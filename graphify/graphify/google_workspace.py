@@ -20,6 +20,19 @@ from typing import Callable, Any
 
 
 GOOGLE_WORKSPACE_EXTENSIONS = {".gdoc", ".gsheet", ".gslides"}
+_DEFAULT_GOOGLE_WORKSPACE_TIMEOUT_S = 120
+
+
+def _google_workspace_timeout_seconds(default: int = _DEFAULT_GOOGLE_WORKSPACE_TIMEOUT_S) -> int:
+    """Parse GRAPHIFY_GOOGLE_WORKSPACE_TIMEOUT; invalid or non-positive values use *default*."""
+    raw = os.environ.get("GRAPHIFY_GOOGLE_WORKSPACE_TIMEOUT", str(default)).strip()
+    if not raw:
+        return default
+    try:
+        timeout = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return timeout if timeout > 0 else default
 
 
 def google_workspace_enabled(value: str | None = None) -> bool:
@@ -140,7 +153,7 @@ def _run_gws_export(file_id: str, mime_type: str, output: Path, resource_key: st
     _ = resource_key
     output = output.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
-    timeout = int(os.environ.get("GRAPHIFY_GOOGLE_WORKSPACE_TIMEOUT", "120"))
+    timeout = _google_workspace_timeout_seconds()
     result = subprocess.run(
         [exe, "drive", "files", "export", "--params", json.dumps(params), "-o", output.name],
         capture_output=True,

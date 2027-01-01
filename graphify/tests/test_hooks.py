@@ -2214,6 +2214,17 @@ def test_watch_rebuild_timeout_runs_off_the_main_thread():
     assert ran == [True], "_rebuild_timeout never ran its body off the main thread"
 
 
+def test_rebuild_timeout_seconds_falls_back_on_invalid_env(monkeypatch):
+    import graphify.watch as watch_mod
+
+    monkeypatch.setenv("GRAPHIFY_REBUILD_TIMEOUT", "not-a-number")
+    assert watch_mod._rebuild_timeout_seconds() == 600
+    monkeypatch.setenv("GRAPHIFY_REBUILD_TIMEOUT", "")
+    assert watch_mod._rebuild_timeout_seconds() == 600
+    monkeypatch.setenv("GRAPHIFY_REBUILD_TIMEOUT", "12")
+    assert watch_mod._rebuild_timeout_seconds() == 12
+
+
 @pytest.mark.skipif(shutil.which("bash") is None, reason="requires a POSIX shell")
 def test_worktree_guard_survives_exported_cdpath(tmp_path):
     """An exported CDPATH must not corrupt the absolute git-dir capture (#4977).

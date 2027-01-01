@@ -25,9 +25,11 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub fn cmd_connect(args: &[String]) -> i32 {
@@ -435,6 +437,19 @@ fn is_circuit_breaker_open(state_dir: &Path, now_ms: i64) -> bool {
     open_until > now_ms
 }
 
+fn resolve_socket_addrs_timeout(host: &str, port: u16, timeout: Duration) -> Option<Vec<SocketAddr>> {
+    let host_owned = host.to_string();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let resolved = (host_owned.as_str(), port)
+            .to_socket_addrs()
+            .ok()
+            .map(|iter| iter.collect::<Vec<_>>());
+        let _ = tx.send(resolved);
+    });
+    rx.recv_timeout(timeout).ok().flatten()
+}
+
 fn http_get_json_fast(
     host: &str,
     port: u16,
@@ -442,11 +457,22 @@ fn http_get_json_fast(
     timeout_ms: u64,
     bearer: Option<&str>,
 ) -> Option<Value> {
-    let addr_str = format!("{host}:{port}");
-    let addrs: Vec<SocketAddr> = addr_str.to_socket_addrs().ok()?.collect();
-    let addr = *addrs.first()?;
-    let dur = Duration::from_millis(timeout_ms);
-    let mut stream = TcpStream::connect_timeout(&addr, dur).ok()?;
+    let dur = Duration::from_millis(timeout_ms.max(1));
+    let trimmed_host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let mut stream = if let Ok(ip) = trimmed_host.parse::<IpAddr>() {
+        TcpStream::connect_timeout(&SocketAddr::new(ip, port), dur).ok()?
+    } else {
+        let mut addrs = resolve_socket_addrs_timeout(trimmed_host, port, dur)?;
+        addrs.sort_by_key(|a| if a.is_ipv4() { 0u8 } else { 1u8 });
+        let mut connected = None;
+        for addr in addrs {
+            if let Ok(s) = TcpStream::connect_timeout(&addr, dur) {
+                connected = Some(s);
+                break;
+            }
+        }
+        connected?
+    };
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(dur));
     let _ = stream.set_write_timeout(Some(dur));

@@ -198,7 +198,10 @@ print(f'[graphify hook] {len(changed)} file(s) changed - rebuilding graph...')
 try:
     from graphify.watch import _rebuild_code, _apply_resource_limits
     _apply_resource_limits()
-    _timeout = int(os.environ.get('GRAPHIFY_REBUILD_TIMEOUT', '600'))
+    try:
+        _timeout = int(os.environ.get('GRAPHIFY_REBUILD_TIMEOUT', '600'))
+    except (TypeError, ValueError):
+        _timeout = 600
     if _timeout > 0:
         if hasattr(signal, 'SIGALRM'):
             def _sigalrm_bail(*_a):
@@ -277,7 +280,10 @@ from pathlib import Path
 import os, signal, sys, threading, multiprocessing
 try:
     _apply_resource_limits()
-    _timeout = int(os.environ.get('GRAPHIFY_REBUILD_TIMEOUT', '600'))
+    try:
+        _timeout = int(os.environ.get('GRAPHIFY_REBUILD_TIMEOUT', '600'))
+    except (TypeError, ValueError):
+        _timeout = 600
     if _timeout > 0:
         if hasattr(signal, 'SIGALRM'):
             def _sigalrm_bail(*_a):

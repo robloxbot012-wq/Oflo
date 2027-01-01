@@ -127,3 +127,14 @@ def test_google_workspace_enabled_env(monkeypatch):
 
     monkeypatch.setenv("GRAPHIFY_GOOGLE_WORKSPACE", "0")
     assert not gw.google_workspace_enabled()
+
+
+def test_google_workspace_timeout_falls_back_on_invalid_or_non_positive(monkeypatch):
+    monkeypatch.setenv("GRAPHIFY_GOOGLE_WORKSPACE_TIMEOUT", "nope")
+    assert gw._google_workspace_timeout_seconds() == 120
+    monkeypatch.setenv("GRAPHIFY_GOOGLE_WORKSPACE_TIMEOUT", "0")
+    assert gw._google_workspace_timeout_seconds() == 120
+    monkeypatch.setenv("GRAPHIFY_GOOGLE_WORKSPACE_TIMEOUT", "-5")
+    assert gw._google_workspace_timeout_seconds() == 120
+    monkeypatch.setenv("GRAPHIFY_GOOGLE_WORKSPACE_TIMEOUT", "45")
+    assert gw._google_workspace_timeout_seconds() == 45
