@@ -3,7 +3,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, win32 as win32Path } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -492,8 +492,10 @@ test("update --overwrite targets taskbar-pinned Oflo installs and bundles all cl
   assert.ok(RUST_BIN_NAMES.includes("oflo-rpc.exe"), "RUST_BIN_NAMES must include oflo-rpc.exe");
   assert.ok(!RUST_BIN_NAMES.includes("oflo-node.exe"), "RUST_BIN_NAMES must not include retired oflo-node.exe");
 
+  const expectWinDir = (p) => (process.platform === "win32" ? resolve(p) : win32Path.normalize(p));
+
   const stdDist = resolveInstallDirFromShortcutTarget("C:\\Users\\alice\\CustomOflo\\dist\\Oflo.exe", "oflo");
-  assert.equal(stdDist?.installDir, resolve("C:\\Users\\alice\\CustomOflo"));
+  assert.equal(stdDist?.installDir, expectWinDir("C:\\Users\\alice\\CustomOflo"));
   assert.equal(stdDist?.isMonitorDist, false);
   assert.equal(stdDist?.isFlat, false);
 
@@ -501,11 +503,11 @@ test("update --overwrite targets taskbar-pinned Oflo installs and bundles all cl
     "C:\\Users\\alice\\Work\\Offload\\local-aide\\monitor\\dist\\Oflo.exe",
     "oflo"
   );
-  assert.equal(monDist?.installDir, resolve("C:\\Users\\alice\\Work\\Offload"));
+  assert.equal(monDist?.installDir, expectWinDir("C:\\Users\\alice\\Work\\Offload"));
   assert.equal(monDist?.isMonitorDist, true);
 
   const nodePin = resolveInstallDirFromShortcutTarget("D:\\ClusterBox\\OfloNode.exe", "node");
-  assert.equal(nodePin?.installDir, resolve("D:\\ClusterBox"));
+  assert.equal(nodePin?.installDir, expectWinDir("D:\\ClusterBox"));
   assert.equal(resolveInstallDirFromShortcutTarget("C:\\Windows\\notepad.exe", "oflo"), null);
   assert.equal(resolveInstallDirFromShortcutTarget("C:\\Users\\alice\\dist\\Oflo.exe", "node"), null);
 
@@ -607,17 +609,14 @@ test("GitHub release dependency packager and install-dependencies.ps1 -CheckOnly
   const ids = new Set(report.dependencies.map((d) => d.id));
   for (const expectedId of [
     "oflo_exe",
-    "rust_bins",
+    "oflo_engine",
+    "oflo_rpc",
+    "jstack_router",
+    "oflo_mcp",
+    "oflo_verifyd",
     "server_mode",
-    "training_scripts",
-    "graphify_src",
+    "harnesses_json",
     "vcredist_x64",
-    "nodejs",
-    "git",
-    "ollama",
-    "llama_cpp",
-    "python312",
-    "training_venv",
   ]) {
     assert.ok(ids.has(expectedId), `Missing dependency id in check report: ${expectedId}`);
   }

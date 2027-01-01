@@ -39,7 +39,9 @@ if (Test-Path -LiteralPath $_trainingEnvHelper -PathType Leaf) {
 trap {
     $errMsg = $_.Exception.Message
     $errLine = if ($_.InvocationInfo) { "line $($_.InvocationInfo.ScriptLineNumber): $($_.InvocationInfo.Line.Trim())" } else { "startup" }
-    Disable-PersistedContinuousOnFailure -Reason "startup_error"
+    if (Get-Command Disable-PersistedContinuousOnFailure -ErrorAction SilentlyContinue) {
+        Disable-PersistedContinuousOnFailure -Reason "startup_error"
+    }
     try {
         $stTarget = if ($StatusPath) { $StatusPath } elseif ($StateDir) { Join-Path $StateDir "training-status.json" } else { "" }
         if ($stTarget) {
@@ -77,7 +79,8 @@ if ([string]::IsNullOrWhiteSpace($BaseDir)) {
     )) {
         $BaseDir = $PSScriptRoot
     } else {
-        $BaseDir = Join-Path $env:USERPROFILE "oflo\training"
+        $userHome = if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) { $env:USERPROFILE } elseif (-not [string]::IsNullOrWhiteSpace($env:HOME)) { $env:HOME } else { [Environment]::GetFolderPath("UserProfile") }
+        $BaseDir = Join-Path $userHome "oflo\training"
     }
 }
 $env:OFLO_TRAINING_DIR = $BaseDir
@@ -101,7 +104,8 @@ $script:EvalOllamaProc = $null
 $script:OwnsRunLock = $false
 $script:ContinuousDisabledByRun = $false
 $EvalOllamaPort = 11439
-$DefaultEngineDir = if ($env:OFLO_ENGINE_DIR) { $env:OFLO_ENGINE_DIR } else { Join-Path $env:USERPROFILE "local-aide\engine" }
+$userHomeForEngine = if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) { $env:USERPROFILE } elseif (-not [string]::IsNullOrWhiteSpace($env:HOME)) { $env:HOME } else { [Environment]::GetFolderPath("UserProfile") }
+$DefaultEngineDir = if ($env:OFLO_ENGINE_DIR) { $env:OFLO_ENGINE_DIR } else { Join-Path $userHomeForEngine "local-aide\engine" }
 $EngineConfigPath = Join-Path $DefaultEngineDir "engine-config.json"
 $SwitchEngineScript = Join-Path $DefaultEngineDir "switch-engine.mjs"
 $MaxConsecRejections = 3
@@ -1423,7 +1427,7 @@ try {
         } -IncludeLogTail
         $finalWritten = $true
         $exitCode = 0
-    } elseif (-not (Test-Path -LiteralPath $PythonExe -PathType Leaf) -or -not (Test-PythonHasTorch $PythonExe)) {
+    } elseif (-not $DryRun -and (-not (Test-Path -LiteralPath $PythonExe -PathType Leaf) -or -not (Test-PythonHasTorch $PythonExe))) {
         $setupScript = Find-SetupVenvScript -BaseTrainingDir $BaseDir
         $bootstrapped = $false
         if ($setupScript -and -not $DryRun) {

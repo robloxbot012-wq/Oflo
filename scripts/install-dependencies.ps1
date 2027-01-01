@@ -149,14 +149,17 @@ function Invoke-WingetInstall {
 }
 
 function Find-Python312 {
-    $candidates = @(
-        (Join-Path $env:LOCALAPPDATA "Programs\Python\Python312\python.exe"),
-        (Join-Path $env:USERPROFILE "AppData\Local\Programs\Python\Python312\python.exe"),
-        "C:\Python312\python.exe",
-        "C:\Program Files\Python312\python.exe",
-        (Join-Path $env:LOCALAPPDATA "Programs\Python\Python311\python.exe"),
-        "C:\Python311\python.exe"
-    )
+    $candidates = New-Object 'System.Collections.Generic.List[string]'
+    if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        $candidates.Add((Join-Path $env:LOCALAPPDATA "Programs\Python\Python312\python.exe"))
+        $candidates.Add((Join-Path $env:LOCALAPPDATA "Programs\Python\Python311\python.exe"))
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+        $candidates.Add((Join-Path $env:USERPROFILE "AppData\Local\Programs\Python\Python312\python.exe"))
+    }
+    $candidates.Add("C:\Python312\python.exe")
+    $candidates.Add("C:\Program Files\Python312\python.exe")
+    $candidates.Add("C:\Python311\python.exe")
     foreach ($c in $candidates) {
         if ($c -and (Test-Path -LiteralPath $c)) { return $c }
     }
@@ -215,8 +218,14 @@ foreach ($bc in $bundledChecks) {
 # =========================================================================
 # 1. Visual C++ 2015-2022 Redistributable (x64) — Only default external dep
 # =========================================================================
-$vcDll = Join-Path $env:SystemRoot "System32\vcruntime140_1.dll"
-$hasVc = Test-Path -LiteralPath $vcDll
+$systemRoot = $env:SystemRoot
+if ([string]::IsNullOrWhiteSpace($systemRoot)) { $systemRoot = $env:windir }
+$vcDll = if (-not [string]::IsNullOrWhiteSpace($systemRoot)) {
+    Join-Path $systemRoot "System32\vcruntime140_1.dll"
+} else {
+    ""
+}
+$hasVc = (-not [string]::IsNullOrWhiteSpace($vcDll)) -and (Test-Path -LiteralPath $vcDll)
 if (-not $hasVc -and (-not $CheckOnly) -and (-not $SkipVcRedist)) {
     [void](Invoke-WingetInstall -PackageId "Microsoft.VCRedist.2015+.x64" -Label "Visual C++ 2015-2022 x64 Runtime")
     $hasVc = Test-Path -LiteralPath $vcDll

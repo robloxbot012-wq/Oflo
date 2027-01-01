@@ -517,6 +517,7 @@ class CliAndRunTrainingPs1ClusterIntegrationTests(unittest.TestCase):
             shutil.copy2(TRAINING_ROOT / "adapter_state.py", scripts_dir / "adapter_state.py")
             copied_ps1 = base / "run-training.ps1"
             shutil.copy2(ps1_path, copied_ps1)
+            shutil.copy2(TRAINING_ROOT / "TrainingEnv.ps1", base / "TrainingEnv.ps1")
 
             ds = base / "datasets" / "train.jsonl"
             ds.parent.mkdir(parents=True, exist_ok=True)

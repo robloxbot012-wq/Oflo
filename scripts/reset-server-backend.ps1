@@ -16,12 +16,14 @@
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [switch]$Force,
+    [Alias('OllamaModelsDir')]
     [string]$ModelsDir = '',
     [string]$TrainingDir = '',
     [string]$LocalAideDir = '',
     [string]$ServerModeDir = '',
     [string]$ServerModeStateDir = '',
-    [switch]$SkipSystemHooks
+    [switch]$SkipSystemHooks,
+    [switch]$SkipLegacyLoraPaths
 )
 
 Set-StrictMode -Version Latest
@@ -111,12 +113,20 @@ public static class OfloResetPathResolver {
 function Normalize-PathString {
     param([string]$PathValue)
     if ([string]::IsNullOrWhiteSpace($PathValue)) { return '' }
-    $p = $PathValue.Trim().Replace('/', '\')
+    $isWindowsHost = ($env:OS -eq 'Windows_NT') -or ($PSVersionTable.PSVersion.Major -le 5) -or ($IsWindows -eq $true)
+    $p = $PathValue.Trim()
+    if ($isWindowsHost) {
+        $p = $p.Replace('/', '\')
+    }
     try {
         $p = [System.IO.Path]::GetFullPath($p)
     } catch {}
-    if ($p.Length -gt 3) {
-        $p = $p.TrimEnd('\')
+    if ($isWindowsHost) {
+        if ($p.Length -gt 3) {
+            $p = $p.TrimEnd('\')
+        }
+    } elseif ($p.Length -gt 1) {
+        $p = $p.TrimEnd('/')
     }
     return $p
 }
