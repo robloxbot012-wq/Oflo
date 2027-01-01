@@ -1087,6 +1087,13 @@ def install(platform: str = "claude", *, project: bool = False, project_dir: Pat
     project_dir = project_dir or Path(".")
     skill_dst = _copy_skill_file(platform, project=project, project_dir=project_dir)
 
+    # `graphify install --platform antigravity` used to copy only the skill.
+    # The always-on rules/workflows live on the dedicated `antigravity install`
+    # path, so a platform-flag install left Antigravity without the layer that
+    # uninstall already expects to remove.
+    if platform in ("antigravity", "antigravity-windows"):
+        _antigravity_finalize(skill_dst, project_dir)
+
     if platform == "kilo":
         # Kilo Code also supports a native /graphify command file.
         command_src = Path(__file__).parent / "command-kilo.md"
@@ -1544,8 +1551,11 @@ def _antigravity_install(project_dir: Path) -> None:
     """Install graphify for Google Antigravity (global skill + .agents/rules + .agents/workflows)."""
     # Copy the skill to ~/.gemini/config/skills/graphify/SKILL.md (global), then
     # lay down the always-on rules/workflows under the project dir.
-    install(platform="antigravity")
-    _antigravity_finalize(_platform_skill_destination("antigravity"), project_dir)
+    install(platform="antigravity", project_dir=project_dir)
+    # install() now writes the always-on layer; keep finalize so a skill that
+    # was copied without frontmatter still gets Antigravity discovery metadata.
+    skill_platform = "antigravity-windows" if sys.platform == "win32" else "antigravity"
+    _antigravity_finalize(_platform_skill_destination(skill_platform), project_dir)
 
     print()
     print("Antigravity will now check the knowledge graph before answering")
@@ -2233,7 +2243,8 @@ def _project_install(platform_name: str, project_dir: Path | None = None, strict
         # Project-scoped: skill in .agents/skills/ PLUS the .agents/rules +
         # .agents/workflows always-on layer (previously this path wrote only the
         # skill, leaving the rules/workflows the uninstall path removes unset).
-        skill_dst = _copy_skill_file("antigravity", project=True, project_dir=project_dir)
+        skill_platform = "antigravity-windows" if sys.platform == "win32" else "antigravity"
+        skill_dst = _copy_skill_file(skill_platform, project=True, project_dir=project_dir)
         _antigravity_finalize(skill_dst, project_dir)
         _print_project_git_add_hint([_project_scope_root(skill_dst, project_dir), project_dir / ".agents"])
     elif platform_name in ("copilot", "pi", "kimi", "minimax", "agents"):
@@ -2261,7 +2272,7 @@ def _project_uninstall(platform_name: str, project_dir: Path | None = None) -> N
         _agents_uninstall(project_dir, platform=platform_name)
         if platform_name == "codex":
             _uninstall_codex_hook(project_dir)
-    elif platform_name == "antigravity":
+    elif platform_name in ("antigravity", "antigravity-windows"):
         _antigravity_uninstall(project_dir, project=True)
     elif platform_name == "devin":
         removed = _remove_skill_file("devin", project=True, project_dir=project_dir)

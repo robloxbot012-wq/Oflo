@@ -112,8 +112,8 @@ def format_hook_command(exe: str, script: str, args: str) -> str:
         return f'"{val}"' if " " in val else val
 
     cmd = f"{_q(exe)} -S {_q(script)} {args}".strip()
-    if os.name == "nt" and " " in exe and " " in script:
-        # Windows cmd /c strips outer quotes when first and last chars are quotes; wrap safely.
+    if os.name == "nt" and cmd.startswith('"') and cmd.endswith('"'):
+        # Windows cmd /c strips a command whose first and last chars are quotes.
         return f'"{cmd}"'
     return cmd
 
