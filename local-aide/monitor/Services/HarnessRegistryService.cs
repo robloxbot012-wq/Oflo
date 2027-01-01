@@ -1160,10 +1160,9 @@ public sealed class HarnessRegistryService
     }
 
     /// <summary>
-    /// Resolves the MCP stdio server executable + args:
-    /// prefers native Rust <c>rust/bin/oflo-mcp.exe</c> (or <c>OFLO_MCP_BIN</c>) when present,
-    /// honors explicit <c>OFLO_NODE_EXE</c> override when set without <c>OFLO_MCP_BIN</c>,
-    /// and falls back cleanly to <c>node + local-aide/scripts/local-aide-mcp.mjs</c>.
+    /// Resolves the MCP stdio server executable + args.
+    /// Always targets native <c>oflo-mcp.exe</c> (or <c>OFLO_MCP_BIN</c>).
+    /// The retired Node <c>local-aide-mcp.mjs</c> fallback is not used.
     /// </summary>
     public (string Command, string[] Args) ResolveMcpCommandAndArgs(HarnessRegistryDocument doc)
     {
@@ -1171,14 +1170,11 @@ public sealed class HarnessRegistryService
         if (!string.IsNullOrWhiteSpace(explicitBin) && File.Exists(explicitBin.Trim()))
             return (explicitBin.Trim(), Array.Empty<string>());
 
-        string? explicitNode = GetEnv("OFLO_NODE_EXE");
-        if (!string.IsNullOrWhiteSpace(explicitNode))
-            return (explicitNode.Trim(), new[] { ResolveMcpScriptPath(doc) });
-
         string binName = string.IsNullOrWhiteSpace(doc.Universal.McpBinaryName) ? "oflo-mcp.exe" : doc.Universal.McpBinaryName;
+        string repoBin = Path.Combine(_configStore.ResolveRepoRoot(), "rust", "bin", binName);
         foreach (string candidate in new[]
         {
-            Path.Combine(_configStore.ResolveRepoRoot(), "rust", "bin", binName),
+            repoBin,
             Path.Combine(AppContext.BaseDirectory, binName),
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "local-aide", "bin", binName)
         })
@@ -1187,7 +1183,7 @@ public sealed class HarnessRegistryService
                 return (candidate, Array.Empty<string>());
         }
 
-        return (ResolveNodeExecutable(), new[] { ResolveMcpScriptPath(doc) });
+        return (repoBin, Array.Empty<string>());
     }
 
     private async Task<HarnessActionResult> RunJstackInstallerAsync(
@@ -1383,16 +1379,5 @@ public sealed class HarnessRegistryService
         string? explicitNode = GetEnv("OFLO_NODE_EXE");
         if (!string.IsNullOrWhiteSpace(explicitNode)) return explicitNode.Trim();
         return FindExecutableOnPath("node.exe") ?? "node";
-    }
-
-    private string ResolveMcpScriptPath(HarnessRegistryDocument doc)
-    {
-        string rel = string.IsNullOrWhiteSpace(doc.Universal.McpScriptRelPath)
-            ? "local-aide/scripts/local-aide-mcp.mjs"
-            : doc.Universal.McpScriptRelPath;
-        string repoCandidate = Path.Combine(_configStore.ResolveRepoRoot(), rel.Replace('/', Path.DirectorySeparatorChar));
-        if (File.Exists(repoCandidate)) return repoCandidate;
-        string userCandidate = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "local-aide", "scripts", "local-aide-mcp.mjs");
-        return File.Exists(userCandidate) ? userCandidate : repoCandidate;
     }
 }

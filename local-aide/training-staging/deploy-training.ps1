@@ -29,7 +29,7 @@ $scriptFiles = @(
 )
 $rootFiles = @("config.json", "TrainingEnv.ps1", "run-training.ps1", "cleanup-storage.ps1", "requirements-training.txt", "setup-venv.ps1")
 $benchFiles = @("aa_intelligence_probes.jsonl", "aa_probe_fixtures.jsonl", "local_aide_probes.jsonl")
-$engineFiles = @("switch-engine.mjs", "llama-router.mjs") # Explicitly excludes engine-config.json!
+$engineFiles = @("switch-engine.mjs", "llama-router.mjs", "engine-config.example.json") # Explicitly excludes engine-config.json!
 
 $isLocalDeploy = [string]::IsNullOrWhiteSpace($RemoteHost) -or ($RemoteHost -in @("localhost", "127.0.0.1"))
 
