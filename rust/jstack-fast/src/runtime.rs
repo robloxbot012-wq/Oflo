@@ -1,8 +1,8 @@
 use crate::dialect::{find_jstack_root, NormalizedEvent};
 use chrono::Utc;
 use oflo_core::{
-    write_atomic_file, ModelCapabilityProfile, OfloConfig, OfloConfigStore, RoutingConfig,
-    RoutingMode, RuntimeHealth,
+    lan_policy, write_atomic_file, ModelCapabilityProfile, OfloConfig, OfloConfigStore,
+    RoutingConfig, RoutingMode, RuntimeHealth,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -407,8 +407,14 @@ fn is_loopback_host(host: &str) -> bool {
     h == "127.0.0.1" || h == "localhost" || h == "::1"
 }
 
+fn endpoint_host_only(raw: &str) -> String {
+    lan_policy::parse_http_endpoint(raw)
+        .map(|p| p.host)
+        .unwrap_or_else(|| raw.trim().to_string())
+}
+
 fn is_tailscale_cgnat_host(raw: &str) -> bool {
-    let host_only = raw.trim().split(':').next().unwrap_or("").trim();
+    let host_only = endpoint_host_only(raw);
     if let Ok(std::net::IpAddr::V4(v4)) = host_only.parse::<std::net::IpAddr>() {
         let b = v4.octets();
         return b[0] == 100 && (64..=127).contains(&b[1]);
@@ -418,7 +424,7 @@ fn is_tailscale_cgnat_host(raw: &str) -> bool {
 
 /// Wired direct-Ethernet / ICS (`192.168.137.x`) or APIPA link-local (`169.254.x.x`) peer.
 fn is_wired_direct_host(raw: &str) -> bool {
-    let host_only = raw.trim().split(':').next().unwrap_or("").trim();
+    let host_only = endpoint_host_only(raw);
     if let Ok(std::net::IpAddr::V4(v4)) = host_only.parse::<std::net::IpAddr>() {
         let b = v4.octets();
         return (b[0] == 192 && b[1] == 168 && b[2] == 137) || (b[0] == 169 && b[1] == 254);
@@ -448,8 +454,8 @@ fn push_host_entry(raw: &str, non_loopback: &mut Vec<String>, has_loopback: &mut
     if t.is_empty() || is_tailscale_cgnat_host(t) {
         return;
     }
-    let host_only = t.split(':').next().unwrap_or(t);
-    if is_loopback_host(host_only) {
+    let host_only = endpoint_host_only(t);
+    if is_loopback_host(&host_only) {
         *has_loopback = true;
         return;
     }
@@ -565,8 +571,8 @@ pub fn prioritize_hosts_from_oflo_json(
         if t.is_empty() || is_tailscale_cgnat_host(t) {
             continue;
         }
-        let host_only = t.split(':').next().unwrap_or(t);
-        if is_loopback_host(host_only) {
+        let host_only = endpoint_host_only(t);
+        if is_loopback_host(&host_only) {
             continue;
         }
         if is_wired_direct_host(t) {
@@ -646,25 +652,12 @@ pub fn configured_hosts() -> Vec<String> {
 }
 
 fn parse_host_port(entry: &str, default_port: u16) -> (String, u16) {
-    if let Some((h, p)) = entry.rsplit_once(':') {
-        if let Ok(port) = p.parse::<u16>() {
-            return (h.trim().to_string(), port);
-        }
-    }
-    (entry.trim().to_string(), default_port)
+    lan_policy::host_port_endpoint(entry, default_port)
+        .unwrap_or_else(|| (entry.trim().to_string(), default_port))
 }
 
 fn parse_http_url(url: &str) -> Option<(String, u16)> {
-    let rest = url.trim().trim_end_matches('/').strip_prefix("http://")?;
-    let (hp, _) = rest.split_once('/').unwrap_or((rest, ""));
-    let (host, port) = hp
-        .rsplit_once(':')
-        .and_then(|(h, p)| p.parse::<u16>().ok().map(|pn| (h.to_string(), pn)))
-        .unwrap_or_else(|| (hp.to_string(), 80));
-    if host.is_empty() {
-        return None;
-    }
-    Some((host, port))
+    lan_policy::host_port_endpoint(url, 80)
 }
 
 pub fn http_get_json_fast_timeouts(
@@ -1710,9 +1703,18 @@ mod tests {
         assert!(def.tailscale_host.is_none());
         assert!(is_tailscale_cgnat_host("100.64.0.1"));
         assert!(is_tailscale_cgnat_host("100.127.255.254:11434"));
+        assert!(is_tailscale_cgnat_host("http://100.64.0.1:11434"));
         assert!(!is_tailscale_cgnat_host("192.168.1.20"));
         assert!(!is_tailscale_cgnat_host("10.0.0.5"));
         assert!(!is_tailscale_cgnat_host("127.0.0.1"));
+        assert_eq!(
+            parse_host_port("http://192.168.1.10:11434", 11434),
+            ("192.168.1.10".into(), 11434)
+        );
+        assert_eq!(
+            parse_http_url("HTTPS://192.168.1.10:11434/v1"),
+            Some(("192.168.1.10".into(), 11434))
+        );
     }
 
     #[test]

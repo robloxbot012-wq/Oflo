@@ -966,6 +966,19 @@ fn endpoint_pool_failover_temp_sweep_and_pipeline_args() {
     pool.retarget("http://192.168.1.50:11438".into(), vec![]);
     assert_eq!(pool.current(), "http://192.168.1.50:11438");
 
+    assert_eq!(
+        parse_endpoint_ip("HTTP://192.168.1.10:11438/oflo/cluster/heartbeat"),
+        Some("192.168.1.10".parse().unwrap())
+    );
+    assert_eq!(
+        parse_endpoint_ip("192.168.137.1"),
+        Some("192.168.137.1".parse().unwrap())
+    );
+    assert_eq!(
+        crate::lan_policy::training_join_endpoint("http://192.168.1.10:11438", 29500).as_deref(),
+        Some("192.168.1.10:29500")
+    );
+
     // Orphan temp dir sweep (> 1h old)
     let tmp = tempdir().unwrap();
     let fresh = tmp.path().join("oflo_worker_fresh");

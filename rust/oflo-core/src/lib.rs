@@ -85,7 +85,8 @@ pub use lan_discovery::LanDiscoveryService;
 pub use lan_pairing::{LanPairingManager, PairClaimOutcome, PairClaimResult};
 pub use lan_policy::{
     check_lan_boundary, check_loopback_only, check_policy_oflo_auth, check_strict_oflo_auth,
-    filter_advertisable_peer_ips, LanAddressPolicy,
+    coordinator_http_url, filter_advertisable_peer_ips, host_port_endpoint, parse_http_endpoint,
+    training_join_endpoint, LanAddressPolicy, ParsedHttpEndpoint,
 };
 pub use graph_cues::{
     estimate_code_tokens, evaluate_warm_pre_grep, evaluate_warm_pre_read,

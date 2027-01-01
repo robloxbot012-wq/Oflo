@@ -1382,20 +1382,15 @@ impl ClusterSupervisorState {
             let bp = *self.bound_port.lock().unwrap_or_else(|e| e.into_inner());
             if bp > 0 { bp } else { DEFAULT_CLUSTER_DAEMON_PORT }
         };
-        let without_scheme = trimmed
-            .strip_prefix("http://")
-            .or_else(|| trimmed.strip_prefix("https://"))
-            .unwrap_or(trimmed);
-        let authority = without_scheme.split('/').next().unwrap_or(without_scheme);
-        let (host_str, port) = if let Some((h, p)) = authority.rsplit_once(':') {
-            (h, p.parse::<u16>().unwrap_or(default_port))
-        } else {
-            (authority, default_port)
+        let Some(parsed) = lan_policy::parse_http_endpoint(trimmed) else {
+            return false;
         };
+        let port = parsed.port.unwrap_or(default_port);
         if port != local_port {
             return false;
         }
-        let Ok(ip) = host_str.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>() else {
+        let host_str = parsed.host.as_str();
+        let Ok(ip) = host_str.parse::<IpAddr>() else {
             return host_str.eq_ignore_ascii_case("localhost");
         };
         let norm = lan_policy::normalize_ip(ip);
@@ -1441,11 +1436,7 @@ impl ClusterSupervisorState {
             if !is_server && self.is_self_endpoint(trimmed, target_port) {
                 return None;
             }
-            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-                Some(trimmed.to_string())
-            } else {
-                Some(format!("http://{trimmed}:{target_port}"))
-            }
+            lan_policy::coordinator_http_url(trimmed, target_port)
         };
 
         let mut ordered = Vec::new();

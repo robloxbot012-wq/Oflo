@@ -1068,14 +1068,17 @@ pub async fn run_cluster_daemon_cli(args: &[String], is_worker: bool) -> i32 {
             let cfg_now = store.load();
             let allow_ll = oflo_core::allows_wired_link_local(&cfg_now)
                 || cfg_now.cluster.transport_mode.allows_wired_link_local();
-            if let Err(err) = lan_policy::validate_cluster_peer_ip(&join_ip, allow_ll) {
-                eprintln!("Invalid --join Coordinator IP '{join_ip}': {err}");
-                return 2;
-            }
+            let clean_join = match lan_policy::validate_cluster_peer_ip(&join_ip, allow_ll) {
+                Ok(ip) => ip,
+                Err(err) => {
+                    eprintln!("Invalid --join Coordinator IP '{join_ip}': {err}");
+                    return 2;
+                }
+            };
             let mut cfg = store.load();
             cfg.set_connectivity_role(ConnectivityRole::ClusterWorker);
-            cfg.cluster.manual_peer_ips.retain(|ip| ip != &join_ip);
-            cfg.cluster.manual_peer_ips.insert(0, join_ip);
+            cfg.cluster.manual_peer_ips.retain(|ip| ip != &clean_join);
+            cfg.cluster.manual_peer_ips.insert(0, clean_join);
             let _ = store.save(cfg, false);
         }
     }
@@ -1238,28 +1241,32 @@ pub async fn run_cluster_daemon_cli(args: &[String], is_worker: bool) -> i32 {
             for extra_ip in &cfg.cluster.manual_peer_ips {
                 let trimmed = extra_ip.trim();
                 if !trimmed.is_empty() && !sup_spawn.is_self_endpoint(trimmed, port) {
-                    let cand = format!("http://{trimmed}:{DEFAULT_CLUSTER_DAEMON_PORT}");
-                    if !cand.eq_ignore_ascii_case(&url)
-                        && !wcfg
-                            .backup_coordinator_urls
-                            .iter()
-                            .any(|b| b.eq_ignore_ascii_case(&cand))
+                    if let Some(cand) = lan_policy::coordinator_http_url(trimmed, DEFAULT_CLUSTER_DAEMON_PORT)
                     {
-                        wcfg.backup_coordinator_urls.push(cand);
+                        if !cand.eq_ignore_ascii_case(&url)
+                            && !wcfg
+                                .backup_coordinator_urls
+                                .iter()
+                                .any(|b| b.eq_ignore_ascii_case(&cand))
+                        {
+                            wcfg.backup_coordinator_urls.push(cand);
+                        }
                     }
                 }
             }
             for h in [&cfg.lan_host, &cfg.last_known_lan_host].into_iter().flatten() {
                 let trimmed = h.ip.trim();
                 if !trimmed.is_empty() && !sup_spawn.is_self_endpoint(trimmed, port) {
-                    let cand = format!("http://{trimmed}:{DEFAULT_CLUSTER_DAEMON_PORT}");
-                    if !cand.eq_ignore_ascii_case(&url)
-                        && !wcfg
-                            .backup_coordinator_urls
-                            .iter()
-                            .any(|b| b.eq_ignore_ascii_case(&cand))
+                    if let Some(cand) = lan_policy::coordinator_http_url(trimmed, DEFAULT_CLUSTER_DAEMON_PORT)
                     {
-                        wcfg.backup_coordinator_urls.push(cand);
+                        if !cand.eq_ignore_ascii_case(&url)
+                            && !wcfg
+                                .backup_coordinator_urls
+                                .iter()
+                                .any(|b| b.eq_ignore_ascii_case(&cand))
+                        {
+                            wcfg.backup_coordinator_urls.push(cand);
+                        }
                     }
                 }
             }
@@ -1309,22 +1316,27 @@ pub async fn run_cluster_daemon_cli(args: &[String], is_worker: bool) -> i32 {
 
         let cfg = store.load();
         let coord_url = flag_value(args, "--coordinator-url")
+            .and_then(|raw| lan_policy::coordinator_http_url(&raw, DEFAULT_CLUSTER_DAEMON_PORT))
             .or_else(|| {
                 flag_value(args, "--join")
-                    .map(|ip| format!("http://{ip}:{DEFAULT_CLUSTER_DAEMON_PORT}"))
+                    .and_then(|ip| lan_policy::coordinator_http_url(&ip, DEFAULT_CLUSTER_DAEMON_PORT))
             })
             .or_else(|| {
                 cfg.lan_host
                     .as_ref()
                     .filter(|h| !h.ip.trim().is_empty() && !sup.is_self_endpoint(h.ip.trim(), port))
-                    .map(|h| format!("http://{}:{DEFAULT_CLUSTER_DAEMON_PORT}", h.ip.trim()))
+                    .and_then(|h| {
+                        lan_policy::coordinator_http_url(h.ip.trim(), DEFAULT_CLUSTER_DAEMON_PORT)
+                    })
             })
             .or_else(|| {
                 cfg.cluster
                     .manual_peer_ips
                     .iter()
                     .find(|ip| !ip.trim().is_empty() && !sup.is_self_endpoint(ip.trim(), port))
-                    .map(|ip| format!("http://{}:{DEFAULT_CLUSTER_DAEMON_PORT}", ip.trim()))
+                    .and_then(|ip| {
+                        lan_policy::coordinator_http_url(ip.trim(), DEFAULT_CLUSTER_DAEMON_PORT)
+                    })
             });
         if let Some(url) = coord_url {
             let token = pairing

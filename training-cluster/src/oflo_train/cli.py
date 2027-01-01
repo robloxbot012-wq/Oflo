@@ -110,6 +110,7 @@ from oflo_train.schemas import (
     utc_now_iso,
 )
 from oflo_train.security import (
+    InvalidEndpointError,
     SecurityError,
     classify_link_class,
     generate_cluster_token,
@@ -117,6 +118,7 @@ from oflo_train.security import (
     is_container_bridge_nic,
     is_private_lan_ip,
     load_cluster_token,
+    parse_http_endpoint,
 )
 from oflo_train.telemetry import TelemetryHub, TelemetryServer
 from oflo_train.trainer_backends import (
@@ -4303,12 +4305,12 @@ def cmd_join(args: argparse.Namespace) -> int:
         candidate_eps: List[AdvertisedEndpoint] = []
         seen_ep_keys: set[tuple[str, int]] = set()
         for raw_item in raw_parts:
-            raw_coord = raw_item.removeprefix("http://").removeprefix("https://").rstrip("/")
-            if ":" in raw_coord:
-                c_ip, port_s = raw_coord.rsplit(":", 1)
-                c_port = int(port_s)
-            else:
-                c_ip, c_port = raw_coord, DEFAULT_CONTROL_PORT
+            try:
+                c_ip, parsed_port = parse_http_endpoint(raw_item)
+            except InvalidEndpointError as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                return 2
+            c_port = int(parsed_port) if parsed_port is not None else DEFAULT_CONTROL_PORT
             if (c_ip, c_port) in seen_ep_keys:
                 continue
             seen_ep_keys.add((c_ip, c_port))

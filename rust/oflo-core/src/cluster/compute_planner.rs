@@ -1525,23 +1525,7 @@ fn is_direct_ethernet_ip_str(ip: &str) -> bool {
 }
 
 fn extract_host_from_url(url: &str) -> Option<String> {
-    let trimmed = url.trim();
-    let without_scheme = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"))
-        .unwrap_or(trimmed);
-    let authority = without_scheme.split('/').next()?;
-    let host = if authority.starts_with('[') {
-        authority.split(']').next()?.trim_start_matches('[')
-    } else {
-        authority.split(':').next()?
-    };
-    let host = host.trim();
-    if host.is_empty() {
-        None
-    } else {
-        Some(host.to_string())
-    }
+    crate::lan_policy::parse_http_endpoint(url).map(|p| p.host)
 }
 
 fn resolve_pipeline_master_addr(

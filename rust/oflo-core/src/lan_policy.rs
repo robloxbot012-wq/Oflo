@@ -704,8 +704,122 @@ pub fn is_trusted_cluster_lan_ip(ip: IpAddr, link_class: LinkClass) -> bool {
     link_class == LinkClass::WiredEthernet && is_rfc3927_link_local(norm)
 }
 
-pub fn validate_manual_lan_ip(raw: &str) -> Result<String, String> {
+/// Host + optional port extracted from an IP, `host:port`, or `http(s)://` / `ofrp://` URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedHttpEndpoint {
+    pub host: String,
+    pub port: Option<u16>,
+}
+
+fn strip_known_url_scheme(raw: &str) -> &str {
+    let lower = raw.as_bytes();
+    for prefix in ["http://", "https://", "ofrp://"] {
+        if lower.len() >= prefix.len()
+            && raw.get(..prefix.len()).is_some_and(|h| h.eq_ignore_ascii_case(prefix))
+        {
+            return &raw[prefix.len()..];
+        }
+    }
+    raw
+}
+
+fn split_host_and_optional_port(authority: &str) -> Option<(String, Option<u16>)> {
+    let authority = authority.trim();
+    if authority.is_empty() {
+        return None;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        if host.is_empty() {
+            return None;
+        }
+        if tail.is_empty() {
+            return Some((host.to_string(), None));
+        }
+        let port_str = tail.strip_prefix(':')?;
+        let port = port_str.parse::<u16>().ok()?;
+        return Some((host.to_string(), Some(port)));
+    }
+    if let Some((host, port_str)) = authority.rsplit_once(':') {
+        if !host.is_empty() && !host.contains(':') {
+            if let Ok(port) = port_str.parse::<u16>() {
+                return Some((host.to_string(), Some(port)));
+            }
+        }
+    }
+    Some((authority.to_string(), None))
+}
+
+/// Parses coordinator/client endpoint text: `192.168.1.10`, `192.168.1.10:11438`,
+/// `http://192.168.1.10:11438/path`, `HTTPS://192.168.1.10`, `[::1]:11438`, or a pasted
+/// readout such as `192.168.1.10:11435 (Ethernet · 2.5 Gbps)`.
+pub fn parse_http_endpoint(raw: &str) -> Option<ParsedHttpEndpoint> {
     let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_scheme = strip_known_url_scheme(trimmed);
+    let authority = without_scheme
+        .split(|c: char| c == '/' || c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '(')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches('/');
+    if authority.is_empty() {
+        return None;
+    }
+    let (mut host, port) = split_host_and_optional_port(authority)?;
+    host = host.trim().trim_matches(|c| c == '[' || c == ']').to_string();
+    if host.is_empty() {
+        return None;
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        host = "127.0.0.1".to_string();
+    }
+    Some(ParsedHttpEndpoint { host, port })
+}
+
+/// Builds `http://{host}:{port}` without double-appending a port already present in `raw`.
+/// IPv6 hosts are bracketed.
+pub fn coordinator_http_url(raw: &str, default_port: u16) -> Option<String> {
+    let parsed = parse_http_endpoint(raw)?;
+    let port = parsed.port.unwrap_or(default_port);
+    Some(format_http_host_port(&parsed.host, port))
+}
+
+/// `host:port` (bracketed IPv6) using `default_port` when `raw` has no explicit port.
+pub fn host_port_endpoint(raw: &str, default_port: u16) -> Option<(String, u16)> {
+    let parsed = parse_http_endpoint(raw)?;
+    Some((parsed.host, parsed.port.unwrap_or(default_port)))
+}
+
+/// Training-join `host:port` that always uses `control_port`, even when `raw` is a cluster URL.
+pub fn training_join_endpoint(raw: &str, control_port: u16) -> Option<String> {
+    let parsed = parse_http_endpoint(raw)?;
+    Some(format_host_port(&parsed.host, control_port))
+}
+
+pub fn format_http_host_port(host: &str, port: u16) -> String {
+    format!("http://{}", format_host_port(host, port))
+}
+
+pub fn format_host_port(host: &str, port: u16) -> String {
+    let clean = host.trim().trim_matches(|c| c == '[' || c == ']');
+    if clean.contains(':') {
+        format!("[{clean}]:{port}")
+    } else {
+        format!("{clean}:{port}")
+    }
+}
+
+fn host_for_ip_validation(raw: &str) -> String {
+    parse_http_endpoint(raw)
+        .map(|p| p.host)
+        .unwrap_or_else(|| raw.trim().to_string())
+}
+
+pub fn validate_manual_lan_ip(raw: &str) -> Result<String, String> {
+    let trimmed = host_for_ip_validation(raw);
     if trimmed.is_empty() {
         return Err(
             "Enter a private LAN IPv4 address (e.g. 192.168.1.20 or 10.0.0.5).".to_string(),
@@ -735,7 +849,7 @@ pub fn validate_manual_lan_ip(raw: &str) -> Result<String, String> {
 /// when `allow_wired_link_local == true` (direct Ethernet-to-Ethernet cable mode). Strictly rejects
 /// Tailscale `100.64.0.0/10` and public IPs.
 pub fn validate_cluster_peer_ip(raw: &str, allow_wired_link_local: bool) -> Result<String, String> {
-    let trimmed = raw.trim();
+    let trimmed = host_for_ip_validation(raw);
     if trimmed.is_empty() {
         return Err("Enter a private LAN or direct-Ethernet IPv4 address.".to_string());
     }
@@ -1370,6 +1484,61 @@ mod tests {
         assert!(validate_cluster_peer_ip("169.254.1.2", false).is_err());
         assert!(validate_cluster_peer_ip("100.64.0.1", true).is_err());
         assert!(validate_cluster_peer_ip("1.1.1.1", true).is_err());
+        assert_eq!(
+            validate_cluster_peer_ip("http://192.168.1.10:11438/", true).unwrap(),
+            "192.168.1.10"
+        );
+        assert_eq!(
+            validate_cluster_peer_ip("192.168.137.1:11435 (Ethernet · 2.5 Gbps)", true).unwrap(),
+            "192.168.137.1"
+        );
+        assert!(validate_cluster_peer_ip("http://100.64.10.1:11438", true).is_err());
+    }
+
+    #[test]
+    fn http_endpoint_parser_strips_schemes_and_does_not_double_append_ports() {
+        let p = parse_http_endpoint("HTTP://192.168.1.10:11438/oflo/cluster/status").unwrap();
+        assert_eq!(p.host, "192.168.1.10");
+        assert_eq!(p.port, Some(11438));
+        assert_eq!(
+            coordinator_http_url("192.168.1.10", 11438).as_deref(),
+            Some("http://192.168.1.10:11438")
+        );
+        assert_eq!(
+            coordinator_http_url("http://192.168.1.10:11438", 11438).as_deref(),
+            Some("http://192.168.1.10:11438")
+        );
+        assert_eq!(
+            coordinator_http_url("192.168.1.10:11438", 11438).as_deref(),
+            Some("http://192.168.1.10:11438")
+        );
+        assert_eq!(
+            coordinator_http_url("https://192.168.1.10", 11438).as_deref(),
+            Some("http://192.168.1.10:11438")
+        );
+        assert_eq!(
+            training_join_endpoint("http://192.168.1.10:11438", 29500).as_deref(),
+            Some("192.168.1.10:29500")
+        );
+        assert_eq!(
+            host_port_endpoint("http://10.0.10.2:11434", 11434),
+            Some(("10.0.10.2".into(), 11434))
+        );
+        assert_eq!(
+            host_port_endpoint("10.0.10.2", 11434),
+            Some(("10.0.10.2".into(), 11434))
+        );
+        let v6 = parse_http_endpoint("http://[fd12:3456::1]:11438").unwrap();
+        assert_eq!(v6.host, "fd12:3456::1");
+        assert_eq!(v6.port, Some(11438));
+        assert_eq!(
+            coordinator_http_url("[fd12:3456::1]", 11438).as_deref(),
+            Some("http://[fd12:3456::1]:11438")
+        );
+        assert_eq!(
+            parse_http_endpoint("localhost:11435").unwrap().host,
+            "127.0.0.1"
+        );
     }
 
     #[test]

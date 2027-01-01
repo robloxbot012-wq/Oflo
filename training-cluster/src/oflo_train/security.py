@@ -381,6 +381,69 @@ def is_private_lan_ip(ip_str: str) -> bool:
     return any(addr in net for net in ALLOWED_PRIVATE_NETWORKS)
 
 
+def parse_http_endpoint(raw: str) -> tuple[str, int | None]:
+    """Extract ``(host, optional_port)`` from an IP, ``host:port``, or ``http(s)://`` URL.
+
+    Handles uppercase schemes, trailing paths, bracketed IPv6, and pasted readout
+    suffixes such as ``192.168.1.10:11435 (Ethernet · 2.5 Gbps)``.
+    """
+    text = (raw or "").strip()
+    if not text:
+        raise InvalidEndpointError("Empty coordinator endpoint.")
+    lowered = text.lower()
+    for prefix in ("http://", "https://", "ofrp://"):
+        if lowered.startswith(prefix):
+            text = text[len(prefix) :]
+            lowered = text.lower()
+            break
+    for sep in ("/", " ", "\t", "\r", "\n", "("):
+        cut = text.find(sep)
+        if cut >= 0:
+            text = text[:cut]
+    text = text.strip().rstrip("/")
+    if not text:
+        raise InvalidEndpointError(f"Missing host in coordinator endpoint {raw!r}.")
+
+    host: str
+    port: int | None = None
+    if text.startswith("["):
+        close = text.find("]")
+        if close < 0:
+            raise InvalidEndpointError(f"Unclosed IPv6 bracket in {raw!r}.")
+        host = text[1:close]
+        tail = text[close + 1 :]
+        if tail:
+            if not tail.startswith(":"):
+                raise InvalidEndpointError(f"Invalid port separator in {raw!r}.")
+            try:
+                parsed_port = int(tail[1:])
+            except ValueError as exc:
+                raise InvalidEndpointError(f"Invalid port in {raw!r}.") from exc
+            if not 1 <= parsed_port <= 65535:
+                raise InvalidEndpointError(f"Port out of range in {raw!r}.")
+            port = parsed_port
+    elif text.count(":") == 1:
+        host, port_s = text.rsplit(":", 1)
+        try:
+            parsed_port = int(port_s)
+        except ValueError:
+            host, port = text, None
+        else:
+            if 1 <= parsed_port <= 65535:
+                port = parsed_port
+            else:
+                raise InvalidEndpointError(f"Port out of range in {raw!r}.")
+    else:
+        host = text
+
+    host = host.strip().strip("[]")
+    if host.lower() == "localhost":
+        host = "127.0.0.1"
+    if not host:
+        raise InvalidEndpointError(f"Missing host in coordinator endpoint {raw!r}.")
+    return host, port
+
+
 def validate_private_lan_ip(
     ip_str: str,
     nic_name: str | None = None,
@@ -388,7 +451,10 @@ def validate_private_lan_ip(
     reject_bridge: bool = True,
 ) -> str:
     """Validate that an endpoint IP is on the private LAN allowlist and not a container bridge."""
-    cleaned = ip_str.strip()
+    try:
+        cleaned, _ = parse_http_endpoint(ip_str)
+    except InvalidEndpointError:
+        cleaned = ip_str.strip()
     try:
         addr = ipaddress.ip_address(cleaned)
     except ValueError as exc:

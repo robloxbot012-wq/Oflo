@@ -976,6 +976,11 @@ mod tests {
         assert!(validate_lan_host("100.64.0.1").is_err());
         assert!(validate_lan_host("100.127.255.10").is_err());
         assert!(validate_lan_host("8.8.8.8").is_err());
+        assert_eq!(
+            validate_lan_host("http://192.168.10.42:11434").unwrap(),
+            "192.168.10.42"
+        );
+        assert!(validate_lan_host("http://100.64.0.1:11434").is_err());
 
         let tmp = TempDir::new().unwrap();
         let state_dir = tmp.path().join("local-aide").join("state");

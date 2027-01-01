@@ -52,6 +52,7 @@ from oflo_train.security import (
     is_container_bridge_ip,
     is_private_lan_ip,
     load_cluster_token,
+    parse_http_endpoint,
     sign_http_request,
     validate_private_lan_ip,
     verify_bearer_token,
@@ -520,6 +521,15 @@ def test_private_lan_allowlist_and_bridge_rejection() -> None:
     ]:
         with pytest.raises(ValidationError):
             AdvertisedEndpoint(ip=ip, link_class="lan_ethernet", nic_name=nic, link_speed_mbps=1000.0)
+
+    assert parse_http_endpoint("HTTP://192.168.1.10:11438/oflo/cluster") == ("192.168.1.10", 11438)
+    assert parse_http_endpoint("192.168.1.10") == ("192.168.1.10", None)
+    assert parse_http_endpoint("192.168.137.1:29500") == ("192.168.137.1", 29500)
+    assert parse_http_endpoint("https://192.168.1.10") == ("192.168.1.10", None)
+    assert parse_http_endpoint("192.168.1.10:11435 (Ethernet · 2.5 Gbps)") == ("192.168.1.10", 11435)
+    assert parse_http_endpoint("[fd12:3456::1]:29500") == ("fd12:3456::1", 29500)
+    assert parse_http_endpoint("localhost:29500") == ("127.0.0.1", 29500)
+    assert validate_private_lan_ip("http://192.168.1.42:11438/", "eth0") == "192.168.1.42"
 
     assert classify_link_class("169.254.10.2", "Ethernet 2") == "direct_ethernet"
     assert classify_link_class("192.168.1.5", "Wi-Fi") == "wifi"

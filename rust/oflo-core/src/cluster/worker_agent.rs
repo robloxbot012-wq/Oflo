@@ -115,18 +115,14 @@ pub fn compute_wifi_heartbeat_backoff_ms(base_ms: u64, jitter_unit: f64) -> u64 
 
 /// Extracts an IPv4/IPv6 host address from a coordinator URL like `http://192.168.1.10:11438`.
 pub fn parse_endpoint_ip(endpoint_url: &str) -> Option<IpAddr> {
-    let trimmed = endpoint_url.trim();
-    let without_scheme = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"))
-        .unwrap_or(trimmed);
-    let authority = without_scheme.split('/').next()?;
-    let host = if authority.starts_with('[') {
-        authority.split(']').next()?.trim_start_matches('[')
-    } else {
-        authority.split(':').next()?
-    };
-    host.trim().parse::<IpAddr>().ok().map(lan_policy::normalize_ip)
+    let parsed = lan_policy::parse_http_endpoint(endpoint_url)?;
+    parsed.host.parse::<IpAddr>().ok().map(lan_policy::normalize_ip)
+}
+
+fn parse_coordinator_ip_field(raw: &str) -> Result<IpAddr, String> {
+    parse_endpoint_ip(raw)
+        .or_else(|| raw.trim().parse::<IpAddr>().ok().map(lan_policy::normalize_ip))
+        .ok_or_else(|| format!("Invalid coordinator IP '{raw}'"))
 }
 
 /// Resolves the exact local NIC matching `endpoint_url` so dual-homed workers report the link
@@ -2813,13 +2809,10 @@ impl WorkerAgent {
         ctx_size: Option<u32>,
         ttl: Duration,
     ) -> bool {
-        let coord_ip: IpAddr = match coordinator_ip.parse() {
+        let coord_ip: IpAddr = match parse_coordinator_ip_field(coordinator_ip) {
             Ok(ip) => ip,
             Err(e) => {
-                self.set_phase(
-                    WorkerPhase::Error,
-                    Some(format!("Invalid coordinator IP '{coordinator_ip}': {e}")),
-                );
+                self.set_phase(WorkerPhase::Error, Some(e));
                 return false;
             }
         };
@@ -3596,9 +3589,9 @@ impl WorkerAgent {
         &self, cfg: &WorkerAgentConfig, rpc_guard_port: u16, rpc_backend_port: u16,
         coordinator_ip: &str, ttl: Duration,
     ) -> bool {
-        let coord_ip: IpAddr = match coordinator_ip.parse() {
+        let coord_ip: IpAddr = match parse_coordinator_ip_field(coordinator_ip) {
             Ok(ip) => ip,
-            Err(e) => { self.set_phase(WorkerPhase::Error, Some(format!("Invalid coordinator IP '{coordinator_ip}': {e}"))); return false; }
+            Err(e) => { self.set_phase(WorkerPhase::Error, Some(e)); return false; }
         };
         let Some(rpc_exe) = resolve_rpc_server_exe(&self.workspace_root, &cfg.engine_dir) else {
             self.handles.lock().await.rpc_retry.record_failure(Instant::now());
@@ -3803,9 +3796,9 @@ impl WorkerAgent {
         local_llama_port: u16, parallel_slots: u32, ctx_size: u32, gpu_layers: i32,
         coordinator_ip: &str, kv_cache_type: &str, ttl: Duration,
     ) -> bool {
-        let coord_ip: IpAddr = match coordinator_ip.parse() {
+        let coord_ip: IpAddr = match parse_coordinator_ip_field(coordinator_ip) {
             Ok(ip) => ip,
-            Err(e) => { self.set_phase(WorkerPhase::Error, Some(format!("Invalid coordinator IP '{coordinator_ip}': {e}"))); return false; }
+            Err(e) => { self.set_phase(WorkerPhase::Error, Some(e)); return false; }
         };
         let Some(llama_exe) = resolve_llama_server_exe(&self.workspace_root, &cfg.engine_dir) else {
             self.handles.lock().await.slot_retry.record_failure(Instant::now());
@@ -4114,12 +4107,10 @@ impl WorkerAgent {
         let _ = fs::create_dir_all(&output_dir);
 
         let format_ep = |raw: &str| -> String {
-            let clean = raw.trim();
-            if clean.contains(':') {
-                clean.to_string()
-            } else {
-                format!("{clean}:{control_port}")
-            }
+            lan_policy::training_join_endpoint(raw, control_port).unwrap_or_else(|| {
+                let clean = raw.trim();
+                lan_policy::format_host_port(clean, control_port)
+            })
         };
         let mut all_coord_eps = vec![format_ep(coordinator_host)];
         for b in coordinator_backup_hosts {

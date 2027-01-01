@@ -63,7 +63,9 @@ pub fn validate_lan_host_with_link_local(
     raw: &str,
     allow_link_local: bool,
 ) -> Result<String, String> {
-    let trimmed = raw.trim();
+    let trimmed = lan_policy::parse_http_endpoint(raw)
+        .map(|p| p.host)
+        .unwrap_or_else(|| raw.trim().to_string());
     if trimmed.is_empty() {
         return Err("empty host".into());
     }
@@ -344,12 +346,8 @@ pub fn resolve_lan_endpoints(store: &OfloConfigStore) -> Vec<ResolvedEndpoint> {
 }
 
 fn split_host_port(raw: &str, default_port: u16) -> (String, u16) {
-    if let Some((h, p)) = raw.trim().rsplit_once(':') {
-        if let Ok(port) = p.parse::<u16>() {
-            return (h.trim().to_string(), port);
-        }
-    }
-    (raw.trim().to_string(), default_port)
+    lan_policy::host_port_endpoint(raw, default_port)
+        .unwrap_or_else(|| (raw.trim().to_string(), default_port))
 }
 
 pub fn resolve_active_model_name(store: &OfloConfigStore) -> String {
