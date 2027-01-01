@@ -103,7 +103,7 @@ $script:ContinuousDisabledByRun = $false
 $EvalOllamaPort = 11439
 $DefaultEngineDir = if ($env:OFLO_ENGINE_DIR) { $env:OFLO_ENGINE_DIR } else { Join-Path $env:USERPROFILE "local-aide\engine" }
 $EngineConfigPath = Join-Path $DefaultEngineDir "engine-config.json"
-$SwitchEngineScript = Join-Path $DefaultEngineDir "switch-engine.mjs"
+$OfloMcpExe = $null
 $MaxConsecRejections = 3
 $CWarnFreeGb = 40.0
 
@@ -180,8 +180,8 @@ if (Test-Path $ConfigPath) {
         if ($cfg.ollama_candidate_tag) { $OllamaCandTag = [string]$cfg.ollama_candidate_tag }
         elseif ($BaseModelTag)         { $OllamaCandTag = "$BaseModelTag-candidate" }
         if ($cfg.eval_ollama_port)     { $EvalOllamaPort = [int]$cfg.eval_ollama_port }
-        if ($cfg.engine_config_path)   { $EngineConfigPath = [string]$cfg.engine_config_path }
-        if ($cfg.switch_engine_script) { $SwitchEngineScript = [string]$cfg.switch_engine_script }
+        if ($cfg.engine_config_path)   { $EngineConfigPath = [Environment]::ExpandEnvironmentVariables([string]$cfg.engine_config_path) }
+        if ($cfg.oflo_mcp_exe)         { $OfloMcpExe = [Environment]::ExpandEnvironmentVariables([string]$cfg.oflo_mcp_exe) }
         if ($cfg.max_consecutive_rejections) { $MaxConsecRejections = [int]$cfg.max_consecutive_rejections }
         if ($cfg.c_drive_warn_free_gb) { $CWarnFreeGb = [double]$cfg.c_drive_warn_free_gb }
 
@@ -866,7 +866,14 @@ function Get-EngineMode {
             if ($ec.mode) { return [string]$ec.mode }
         } catch { }
     }
+    if (Resolve-OfloMcpExecutable) { return "oflo-engine" }
     return "ollama"
+}
+
+function Test-NativeEngineMode {
+    param([string]$Mode)
+    $m = ([string]$Mode).Trim().ToLowerInvariant()
+    return @("llama-server", "oflo-engine", "oflo-engine-v8", "v8") -contains $m
 }
 
 function Write-DiskWarningIfLow {
@@ -932,6 +939,33 @@ function Resolve-NodeExecutable {
             } catch { }
         }
     }
+    return $null
+}
+
+function Resolve-OfloMcpExecutable {
+    $candidates = New-Object System.Collections.Generic.List[string]
+    if ($OfloMcpExe) { [void]$candidates.Add($OfloMcpExe) }
+    if ($env:OFLO_MCP_EXE) { [void]$candidates.Add($env:OFLO_MCP_EXE.Trim()) }
+    if ($env:OFLO_MCP_BIN) { [void]$candidates.Add($env:OFLO_MCP_BIN.Trim()) }
+    $repoGuess = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+    if ($env:OFLO_REPO_ROOT) {
+        [void]$candidates.Add((Join-Path $env:OFLO_REPO_ROOT "rust\bin\oflo-mcp.exe"))
+        [void]$candidates.Add((Join-Path $env:OFLO_REPO_ROOT "rust\target\debug\oflo-mcp.exe"))
+        [void]$candidates.Add((Join-Path $env:OFLO_REPO_ROOT "rust\target\release\oflo-mcp.exe"))
+    }
+    if ($repoGuess) {
+        [void]$candidates.Add((Join-Path $repoGuess "rust\bin\oflo-mcp.exe"))
+        [void]$candidates.Add((Join-Path $repoGuess "rust\target\debug\oflo-mcp.exe"))
+        [void]$candidates.Add((Join-Path $repoGuess "rust\target\release\oflo-mcp.exe"))
+    }
+    if ($env:USERPROFILE) {
+        [void]$candidates.Add((Join-Path $env:USERPROFILE "local-aide\bin\oflo-mcp.exe"))
+    }
+    foreach ($candidate in $candidates) {
+        if ($candidate -and (Test-Path -LiteralPath $candidate)) { return $candidate }
+    }
+    $cmd = Get-Command oflo-mcp.exe -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source) { return $cmd.Source }
     return $null
 }
 
@@ -1046,12 +1080,13 @@ $script:OllamaWasRunning = $false
 function Stop-OllamaForTraining {
     if ($DryRun) { return }
     [void](Write-DiskWarningIfLow)
-    if ((Get-EngineMode) -eq "llama-server" -and (Test-Path -LiteralPath $SwitchEngineScript)) {
-        Write-Log "Draining llama-router + llama-server.exe via switch-engine.mjs --drain-for-lora..."
+    if (Test-NativeEngineMode (Get-EngineMode)) {
+        Write-Log "Draining oflo-engine + jstack-router via oflo-mcp.exe stop-engine..."
         try {
-            $nodeExe = Resolve-NodeExecutable
-            if ($nodeExe) { & $nodeExe $SwitchEngineScript --drain-for-lora | ForEach-Object { Write-Log "[switch-engine] $_" } }
-        } catch { Write-Log "WARN: switch-engine drain failed: $($_.Exception.Message)" }
+            $mcpExe = Resolve-OfloMcpExecutable
+            if ($mcpExe) { & $mcpExe stop-engine | ForEach-Object { Write-Log "[stop-engine] $_" } }
+            else { Write-Log "WARN: oflo-mcp.exe not found; falling back to process stop for native engine drain." }
+        } catch { Write-Log "WARN: native engine drain failed: $($_.Exception.Message)" }
     }
     # Never spawn `ollama stop` via piped child process (auto-starts daemon and deadlocks pipes).
     $ollamaProcs = Get-Process -Name "ollama" -ErrorAction SilentlyContinue
@@ -1077,7 +1112,7 @@ function Stop-OllamaForTraining {
         Stop-Process -Name "ollama", "ollama app" -Force -ErrorAction SilentlyContinue
         Start-Sleep -Seconds 1
     }
-    foreach ($procName in @("ollama app", "ollama", "llama-server", "jstack-router", "ollama_llama_server")) {
+    foreach ($procName in @("ollama app", "ollama", "llama-server", "oflo-engine", "oflo-rpc", "oflo-verifyd", "jstack-router", "ollama_llama_server")) {
         $procs = Get-Process -Name $procName -ErrorAction SilentlyContinue
         if ($procs) {
             Write-Log "Pausing $procName ($($procs.Count) proc) to protect GPU VRAM and host RAM during training..."
@@ -1219,12 +1254,12 @@ function Invoke-EngineRecovery {
     $mode = Get-EngineMode
     $maxAttempts = 3
     for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
-        if ($mode -eq "llama-server" -and (Test-Path -LiteralPath $SwitchEngineScript)) {
+        if (Test-NativeEngineMode $mode) {
             try {
-                $nodeExe = Resolve-NodeExecutable
-                if (-not $nodeExe) { throw "node.exe not found for switch-engine recovery." }
-                Write-Log "Engine recovery (attempt $attempt/$maxAttempts): reconciling llama-server + jstack-router via switch-engine.mjs --ensure..."
-                & $nodeExe $SwitchEngineScript --ensure | ForEach-Object { Write-Log "[switch-engine] $_" }
+                $mcpExe = Resolve-OfloMcpExecutable
+                if (-not $mcpExe) { throw "oflo-mcp.exe not found for native engine recovery." }
+                Write-Log "Engine recovery (attempt $attempt/$maxAttempts): reconciling oflo-engine + jstack-router via oflo-mcp.exe start-engine..."
+                & $mcpExe start-engine | ForEach-Object { Write-Log "[start-engine] $_" }
                 $eh = Invoke-RestMethod -Uri "http://127.0.0.1:11436/health" -TimeoutSec 5 -ErrorAction Stop
                 $rh = Invoke-RestMethod -Uri "http://127.0.0.1:11434/router/health" -TimeoutSec 5 -ErrorAction Stop
                 $rv = [string](Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/version" -TimeoutSec 5 -ErrorAction Stop).version
@@ -1241,10 +1276,10 @@ function Invoke-EngineRecovery {
                     } catch { }
                 }
                 Write-Log "Engine recovery verified: engine=$($eh.status) routerOk=$($rh.ok) version=$rv tagDigestMatch=$($activeDigest -and ($tagDigest -replace '^sha256:','') -eq $activeDigest)"
-                $script:RecoveryAction = "engine_restored_llama_server_attempt_$attempt"
+                $script:RecoveryAction = "engine_restored_oflo_engine_attempt_$attempt"
                 return $true
             } catch {
-                Write-Log "ERROR: Engine recovery (llama-server attempt $attempt/$maxAttempts) failed: $($_.Exception.Message)"
+                Write-Log "ERROR: Engine recovery (native engine attempt $attempt/$maxAttempts) failed: $($_.Exception.Message)"
                 if ($attempt -lt $maxAttempts) { Start-Sleep -Seconds ($attempt * 2) }
             }
         } else {
@@ -2390,7 +2425,7 @@ try {
     try { Stop-ActiveChild } catch { Write-Log "WARN: Stop-ActiveChild failed in finally: $($_.Exception.Message)" }
     try { Stop-EvalOllama } catch { }
 
-    # 2. Release run-lock BEFORE Invoke-EngineRecovery so switch-engine.mjs --ensure sees unlocked GPU
+    # 2. Release run-lock BEFORE Invoke-EngineRecovery so oflo-mcp.exe start-engine sees unlocked GPU
     try { Release-RunLock } catch { }
 
     # 3. Guarantee training-status.json is NEVER stuck in "running" or "evaluating"
@@ -2421,7 +2456,7 @@ try {
         Write-Log "WARN: failed to finalize training-status.json in finally: $($_.Exception.Message)"
     }
 
-    # 4. ALWAYS bring llama-server.exe + jstack-router.exe (or Ollama) back online (up to 3 retries)
+    # 4. ALWAYS bring oflo-engine.exe + jstack-router.exe (or Ollama) back online (up to 3 retries)
     $engineRecovered = $false
     try {
         $engineRecovered = [bool](Invoke-EngineRecovery)

@@ -29,7 +29,7 @@ $scriptFiles = @(
 )
 $rootFiles = @("config.json", "TrainingEnv.ps1", "run-training.ps1", "cleanup-storage.ps1", "requirements-training.txt", "setup-venv.ps1")
 $benchFiles = @("aa_intelligence_probes.jsonl", "aa_probe_fixtures.jsonl", "local_aide_probes.jsonl")
-$engineFiles = @("switch-engine.mjs", "llama-router.mjs") # Explicitly excludes engine-config.json!
+$engineFiles = @() # Native oflo-engine is deployed with the Rust runtime; engine-config.json stays excluded.
 
 $isLocalDeploy = [string]::IsNullOrWhiteSpace($RemoteHost) -or ($RemoteHost -in @("localhost", "127.0.0.1"))
 
@@ -79,7 +79,7 @@ foreach (`$rf in @('config.json','run-training.ps1','cleanup-storage.ps1')) {
   `$p = Join-Path '$RemoteBase' `$rf; if (Test-Path `$p) { Copy-Item `$p '$backupDir\' -Force }
 }
 if (Test-Path '$RemoteBase\benchmarks') { Copy-Item '$RemoteBase\benchmarks\*.jsonl' '$backupDir\benchmarks\' -Force -ErrorAction SilentlyContinue }
-foreach (`$ef in @('switch-engine.mjs','llama-router.mjs')) {
+foreach (`$ef in @('engine-config.example.json')) {
   `$p = Join-Path '$RemoteEngine' `$ef; if (Test-Path `$p) { Copy-Item `$p '$backupDir\engine\' -Force }
 }
 "@ | Out-Null
