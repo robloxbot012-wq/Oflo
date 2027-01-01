@@ -6,6 +6,7 @@ using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Linq;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -663,10 +664,14 @@ public sealed class ClusterDaemonService : IDisposable
                 LastError = "Cluster daemon returned empty status JSON.";
                 return (null, LastError);
             }
+            var errors = new List<string>();
             if (parsed.ClusterErrors is { Count: > 0 })
-                LastError = string.Join(" | ", parsed.ClusterErrors);
-            else
-                LastError = "";
+                errors.AddRange(parsed.ClusterErrors.Where(e => !string.IsNullOrWhiteSpace(e)).Select(e => e.Trim()));
+            string? coordErr = ClusterConnectionErrors.FormatFromSnapshot(parsed);
+            if (!string.IsNullOrWhiteSpace(coordErr)
+                && errors.TrueForAll(e => e.IndexOf(coordErr, StringComparison.OrdinalIgnoreCase) < 0))
+                errors.Add(coordErr);
+            LastError = errors.Count > 0 ? string.Join(" | ", errors) : "";
             return (parsed, LastError);
         }
         catch (Exception ex)

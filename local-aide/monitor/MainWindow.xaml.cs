@@ -361,9 +361,15 @@ public partial class MainWindow : Window
                         !string.IsNullOrWhiteSpace(health.LastError)
                             ? health.LastError
                             : $"Control reachable, inference port :{health.ActiveRouterPort} unreachable — check firewall or router",
-                    ClusterConnectionState.Degraded => $"Monitor connected ({activeIp}) — syncing cluster worker lease...",
-                    ClusterConnectionState.Reconnecting => $"Reconnecting to Main Server {activeIp}...",
-                    ClusterConnectionState.Disconnected => $"Main Server {activeIp} unreachable — auto-reconnecting",
+                    ClusterConnectionState.Degraded => !string.IsNullOrWhiteSpace(health?.LastError)
+                        ? health!.LastError
+                        : $"Monitor connected ({activeIp}) — syncing cluster worker lease...",
+                    ClusterConnectionState.Reconnecting => !string.IsNullOrWhiteSpace(health?.LastError)
+                        ? health!.LastError
+                        : $"Reconnecting to Main Server {activeIp}...",
+                    ClusterConnectionState.Disconnected => !string.IsNullOrWhiteSpace(health?.LastError)
+                        ? health!.LastError
+                        : $"Main Server {activeIp} unreachable — auto-reconnecting",
                     ClusterConnectionState.AuthRejected => $"Pairing token rejected by {activeIp} — re-pair required",
                     _ => paired ? $"Connecting to Main Server {activeIp}..." : "Not paired to Main Server"
                 };
@@ -409,8 +415,12 @@ public partial class MainWindow : Window
                         ? health.LastError
                         : $"Control reachable, inference port :{health.ActiveRouterPort} unreachable — check firewall or router",
                 ClusterConnectionState.Degraded => !string.IsNullOrWhiteSpace(health?.LastError) ? health!.LastError : $"Client PC degraded ({activeIp})",
-                ClusterConnectionState.Reconnecting => $"Client PC reconnecting to {activeIp}...",
-                ClusterConnectionState.Disconnected => $"Client PC offline — {activeIp} unreachable",
+                ClusterConnectionState.Reconnecting => !string.IsNullOrWhiteSpace(health?.LastError)
+                    ? health!.LastError
+                    : $"Client PC reconnecting to {activeIp}...",
+                ClusterConnectionState.Disconnected => !string.IsNullOrWhiteSpace(health?.LastError)
+                    ? health!.LastError
+                    : $"Client PC offline — {activeIp} unreachable",
                 ClusterConnectionState.AuthRejected => $"Pairing revoked by {activeIp} — re-pair required",
                 _ => paired ? $"Client PC connecting to {activeIp}..." : "Client PC (unpaired)"
             };

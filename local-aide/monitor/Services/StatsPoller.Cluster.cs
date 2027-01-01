@@ -290,6 +290,11 @@ public sealed partial class StatsPoller
                             errs.AddRange(res.Data.ClusterErrors);
                         if (!string.IsNullOrWhiteSpace(LatestLocalClusterStatus?.LocalWorkerError))
                             errs.Add(LatestLocalClusterStatus!.LocalWorkerError!.Trim());
+                        string? coordErr = ClusterConnectionErrors.FormatFromSnapshot(LatestLocalClusterStatus)
+                            ?? ClusterConnectionErrors.FormatFromSnapshot(res.Data);
+                        if (!string.IsNullOrWhiteSpace(coordErr)
+                            && errs.TrueForAll(e => e.IndexOf(coordErr, StringComparison.OrdinalIgnoreCase) < 0))
+                            errs.Add(coordErr);
                         LastClusterDaemonError = errs.Count > 0 ? string.Join(" | ", errs) : "";
                     }
                     else if (!string.IsNullOrWhiteSpace(lastErr))
@@ -568,18 +573,51 @@ public sealed partial class StatsPoller
             state = ClusterConnectionState.Disconnected;
         }
 
-        string errMsg = state switch
+        var localStatus = LatestLocalClusterStatus;
+        var wireKind = localStatus?.ConnectionErrorKind ?? ClusterConnectionErrorKind.None;
+        state = ClusterConnectionErrors.OverlayCoordinatorState(
+            state,
+            monitorReachable,
+            localStatus?.ConnectionState,
+            wireKind);
+        if (!string.IsNullOrWhiteSpace(localStatus?.LastSelfHealAction)
+            && string.IsNullOrWhiteSpace(_lastSelfHealAction))
+            _lastSelfHealAction = localStatus!.LastSelfHealAction!.Trim();
+
+        var displayKind = wireKind;
+        if (!displayKind.IsFault())
         {
-            ClusterConnectionState.Connected => "",
-            ClusterConnectionState.Degraded when !routerReachable =>
-                $"Control reachable ({activeIp}:{activeMonitorPort}), inference port :{activeRouterPort} unreachable — check firewall or router",
-            ClusterConnectionState.Degraded => !string.IsNullOrWhiteSpace(LatestLocalClusterStatus?.LocalWorkerError)
-                ? LatestLocalClusterStatus!.LocalWorkerError!
-                : $"Monitor connected ({activeIp}:11435), syncing cluster worker lease (:11438)...",
-            _ => !string.IsNullOrWhiteSpace(_lastRemoteError)
-                ? _lastRemoteError
-                : $"Main Server PC unreachable ({activeIp})"
-        };
+            var classified = ClusterConnectionErrors.ClassifyFromMessage(localStatus?.LocalWorkerError);
+            if (classified.IsFault() && classified != ClusterConnectionErrorKind.Unknown)
+                displayKind = classified;
+        }
+        if (!displayKind.IsFault() || displayKind == ClusterConnectionErrorKind.Unknown)
+        {
+            var fromRemote = ClusterConnectionErrors.ClassifyFromMessage(_lastRemoteError);
+            if (fromRemote.IsFault() && fromRemote != ClusterConnectionErrorKind.Unknown)
+                displayKind = fromRemote;
+        }
+
+        string errMsg;
+        if (wireKind.IsFault())
+            errMsg = ClusterConnectionErrors.FormatUserMessage(wireKind, activeIp);
+        else if (displayKind.IsFault() && displayKind != ClusterConnectionErrorKind.Unknown)
+            errMsg = ClusterConnectionErrors.FormatUserMessage(displayKind, activeIp);
+        else
+        {
+            errMsg = state switch
+            {
+                ClusterConnectionState.Connected => "",
+                ClusterConnectionState.Degraded when !routerReachable =>
+                    $"Control reachable ({activeIp}:{activeMonitorPort}), inference port :{activeRouterPort} unreachable — check firewall or router",
+                ClusterConnectionState.Degraded => !string.IsNullOrWhiteSpace(localStatus?.LocalWorkerError)
+                    ? localStatus!.LocalWorkerError!
+                    : $"Monitor connected ({activeIp}:11435), syncing cluster worker lease (:11438)...",
+                _ => !string.IsNullOrWhiteSpace(_lastRemoteError)
+                    ? _lastRemoteError
+                    : $"Main Server PC unreachable ({activeIp})"
+            };
+        }
 
         PublishConnectionHealth(new ConnectionHealthSnapshot
         {
@@ -598,7 +636,8 @@ public sealed partial class StatsPoller
             ConsecutiveFailures = _consecutiveRemoteFailures,
             LastSuccessUtc = _lastRemoteSnapUtc == DateTime.MinValue ? null : new DateTimeOffset(_lastRemoteSnapUtc, TimeSpan.Zero),
             LastError = errMsg,
-            LastSelfHealAction = _lastSelfHealAction
+            LastSelfHealAction = _lastSelfHealAction,
+            ErrorKind = displayKind
         });
     }
 

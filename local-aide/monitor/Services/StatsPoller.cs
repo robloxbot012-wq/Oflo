@@ -450,7 +450,7 @@ public sealed partial class StatsPoller : IDisposable
 
     public ClusterDaemonService? ClusterDaemon { get; set; }
     public ClusterStatusSnapshot? LatestClusterStatus { get; internal set; }
-    public ClusterStatusSnapshot? LatestLocalClusterStatus { get; private set; }
+    public ClusterStatusSnapshot? LatestLocalClusterStatus { get; internal set; }
     public string LastClusterDaemonError { get; private set; } = "";
     private DateTime _lastClusterStatusFetchUtc = DateTime.MinValue;
 
