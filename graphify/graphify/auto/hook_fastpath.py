@@ -60,7 +60,7 @@ from graphify.auto.config import (
     resolve_real_python,
     to_posix_rel,
 )
-from graphify.auto.cursor_store import load_cursor, save_cursor
+from graphify.auto.cursor_store import cursor_lock, load_cursor, save_cursor
 from graphify.auto.delta import fold_revisions
 from graphify.auto.dirty import check_dirty, enqueue_pending_drop, is_rebuild_locked
 from graphify.auto.git_exclude import ensure_git_exclude
@@ -215,19 +215,20 @@ def _handle_session_start(
     rev = int(state.get("revision") or 0)
     epoch_id = str(state.get("epoch_id") or "")
     struct_hash = str(state.get("structural_hash") or "")
-    cursor = load_cursor(event.host, project_id, event.conversation_id, repo_root)
-    save_cursor(
-        replace(
-            cursor,
-            epoch_id=epoch_id,
-            seed_injected=True,
-            last_seen_revision=rev,
-            last_structural_hash=struct_hash,
-            turn_full_code_reads=0,
-            turn_graph_queried=False,
-            last_denied_key="",
+    with cursor_lock(event.host, project_id, event.conversation_id):
+        cursor = load_cursor(event.host, project_id, event.conversation_id, repo_root)
+        save_cursor(
+            replace(
+                cursor,
+                epoch_id=epoch_id,
+                seed_injected=True,
+                last_seen_revision=rev,
+                last_structural_hash=struct_hash,
+                turn_full_code_reads=0,
+                turn_graph_queried=False,
+                last_denied_key="",
+            )
         )
-    )
     return HookDecision(kind="inject_seed", text=seed_text, revision=rev, reason="session_seed")
 
 
@@ -238,88 +239,89 @@ def _handle_turn_start(
     config: AutoConfig,
 ) -> HookDecision:
     state = _ensure_fresh_state(repo_root, reason="turn_start", wait_ms=config.turn_wait_ms)
-    cursor = load_cursor(event.host, project_id, event.conversation_id, repo_root)
+    with cursor_lock(event.host, project_id, event.conversation_id):
+        cursor = load_cursor(event.host, project_id, event.conversation_id, repo_root)
 
-    # Reset per-turn exploration counters at the start of every user turn
-    base_cursor = replace(
-        cursor,
-        turn_full_code_reads=0,
-        turn_graph_queried=False,
-        last_denied_key="",
-    )
+        # Reset per-turn exploration counters at the start of every user turn
+        base_cursor = replace(
+            cursor,
+            turn_full_code_reads=0,
+            turn_graph_queried=False,
+            last_denied_key="",
+        )
 
-    if not state:
-        if (
-            cursor.turn_full_code_reads != 0
-            or cursor.turn_graph_queried
-            or cursor.last_denied_key
-        ):
-            save_cursor(base_cursor)
-        return HookDecision(kind="noop", reason="cold_building")
+        if not state:
+            if (
+                cursor.turn_full_code_reads != 0
+                or cursor.turn_graph_queried
+                or cursor.last_denied_key
+            ):
+                save_cursor(base_cursor)
+            return HookDecision(kind="noop", reason="cold_building")
 
-    rev = int(state.get("revision") or 0)
-    epoch_id = str(state.get("epoch_id") or "")
-    struct_hash = str(state.get("structural_hash") or "")
+        rev = int(state.get("revision") or 0)
+        epoch_id = str(state.get("epoch_id") or "")
+        struct_hash = str(state.get("structural_hash") or "")
 
-    # Current/already-open chats where SessionStart fired before Auto-Graphify was installed
-    # (or missed during cold build) receive the compact seed automatically on their next turn!
-    if not cursor.seed_injected:
-        seed_text = str((state.get("base_seed_cache") or {}).get("text") or "").strip()
-        if not seed_text:
-            return HookDecision(kind="noop", reason="empty_seed")
-        # Only mark seed_injected=True if the host actually delivers TurnStart injection
-        can_inject_turn = event.host != "cursor" or config.cursor_prompt_context_injection
+        # Current/already-open chats where SessionStart fired before Auto-Graphify was installed
+        # (or missed during cold build) receive the compact seed automatically on their next turn!
+        if not cursor.seed_injected:
+            seed_text = str((state.get("base_seed_cache") or {}).get("text") or "").strip()
+            if not seed_text:
+                return HookDecision(kind="noop", reason="empty_seed")
+            # Only mark seed_injected=True if the host actually delivers TurnStart injection
+            can_inject_turn = event.host != "cursor" or config.cursor_prompt_context_injection
+            save_cursor(
+                replace(
+                    base_cursor,
+                    epoch_id=epoch_id,
+                    seed_injected=can_inject_turn,
+                    last_seen_revision=rev,
+                    last_structural_hash=struct_hash,
+                )
+            )
+            return HookDecision(kind="inject_seed", text=seed_text, revision=rev, reason="late_seed")
+
+        epoch_mismatch = bool(cursor.epoch_id and epoch_id and cursor.epoch_id != epoch_id)
+        if not epoch_mismatch and cursor.last_seen_revision == rev:
+            if (
+                cursor.turn_full_code_reads != 0
+                or cursor.turn_graph_queried
+                or cursor.last_denied_key
+            ):
+                save_cursor(base_cursor)
+            return HookDecision(kind="noop", revision=rev, reason="clean_synced")
+
+        delta_text = fold_revisions(
+            list(state.get("revisions") or ()),
+            cursor.last_seen_revision,
+            rev,
+            epoch_mismatch=epoch_mismatch,
+            stats=state.get("stats"),
+            budget=config.delta_token_budget,
+        )
         save_cursor(
             replace(
                 base_cursor,
                 epoch_id=epoch_id,
-                seed_injected=can_inject_turn,
+                seed_injected=True,
                 last_seen_revision=rev,
                 last_structural_hash=struct_hash,
             )
         )
-        return HookDecision(kind="inject_seed", text=seed_text, revision=rev, reason="late_seed")
-
-    epoch_mismatch = bool(cursor.epoch_id and epoch_id and cursor.epoch_id != epoch_id)
-    if not epoch_mismatch and cursor.last_seen_revision == rev:
-        if (
-            cursor.turn_full_code_reads != 0
-            or cursor.turn_graph_queried
-            or cursor.last_denied_key
-        ):
-            save_cursor(base_cursor)
-        return HookDecision(kind="noop", revision=rev, reason="clean_synced")
-
-    delta_text = fold_revisions(
-        list(state.get("revisions") or ()),
-        cursor.last_seen_revision,
-        rev,
-        epoch_mismatch=epoch_mismatch,
-        stats=state.get("stats"),
-        budget=config.delta_token_budget,
-    )
-    save_cursor(
-        replace(
-            base_cursor,
-            epoch_id=epoch_id,
-            seed_injected=True,
-            last_seen_revision=rev,
-            last_structural_hash=struct_hash,
-        )
-    )
-    if not delta_text:
-        return HookDecision(kind="noop", revision=rev, reason="empty_delta")
-    if event.host == "cursor" and not config.cursor_prompt_context_injection:
-        # beforeSubmitPrompt cannot carry context: stash the range for turn_context to claim once.
-        record_pending_delta(
-            repo_root,
-            event.host,
-            from_rev=cursor.last_seen_revision,
-            to_rev=rev,
-            epoch_id=epoch_id,
-            epoch_mismatch=epoch_mismatch,
-        )
-    return HookDecision(kind="inject_delta", text=delta_text, revision=rev, reason="turn_delta")
+        if not delta_text:
+            return HookDecision(kind="noop", revision=rev, reason="empty_delta")
+        if event.host == "cursor" and not config.cursor_prompt_context_injection:
+            # beforeSubmitPrompt cannot carry context: stash the range for turn_context to claim once.
+            record_pending_delta(
+                repo_root,
+                event.host,
+                from_rev=cursor.last_seen_revision,
+                to_rev=rev,
+                epoch_id=epoch_id,
+                epoch_mismatch=epoch_mismatch,
+            )
+        return HookDecision(kind="inject_delta", text=delta_text, revision=rev, reason="turn_delta")
 
 
 def _extract_event_candidate_paths(event: NormalizedHookEvent) -> list[str]:

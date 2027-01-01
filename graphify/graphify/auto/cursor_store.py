@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import time
@@ -15,6 +16,15 @@ from graphify.auto.config import (
 )
 from graphify.auto.models import HostKind, SessionCursor
 
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
+
 _CURSOR_TTL_S = 30.0 * 86400.0
 _GC_INTERVAL_S = 86400.0
 _GC_MAX_UNLINKS = 50
@@ -28,6 +38,34 @@ def cursor_path(host: HostKind, project_id: str, conversation_id: str) -> Path:
     conv = (conversation_id or "default").strip() or "default"
     conv_hash = hashlib.sha256(conv.encode("utf-8")).hexdigest()[:16]
     return sessions_root() / host / project_id / f"{conv_hash}.json"
+
+
+@contextlib.contextmanager
+def cursor_lock(host: HostKind, project_id: str, conversation_id: str):
+    """Serialize load-modify-save of one conversation cursor across hook processes."""
+    path = cursor_path(host, project_id, conversation_id)
+    lock_path = path.with_suffix(".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(lock_path, "a+b")
+    locked = False
+    try:
+        if fcntl is not None:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            locked = True
+        elif msvcrt is not None:
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+            locked = True
+        yield
+    finally:
+        if locked:
+            with contextlib.suppress(OSError):
+                if fcntl is not None:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                elif msvcrt is not None:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        fh.close()
 
 
 def load_cursor(

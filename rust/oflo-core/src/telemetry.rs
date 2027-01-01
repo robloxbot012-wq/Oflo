@@ -1,6 +1,6 @@
 use crate::models::{ActiveJob, GpuInfo, ModeStat, OllamaModelInfo, StatsSnapshot, TelemetryEvent};
 use crate::pricing::ModelPricingService;
-use crate::resilience::strip_utf8_bom;
+use crate::resilience::{strip_utf8_bom, with_file_lock};
 use chrono::{DateTime, Local, Utc};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Deserialize;
@@ -214,7 +214,10 @@ impl TelemetryStore {
         if live_tps <= 0.05 {
             if let Some(last) = guard.events.iter().rev().find(|e| e.tokens_per_sec > 0.1) {
                 if let Ok(dt) = DateTime::parse_from_rfc3339(&last.ts) {
-                    if now.signed_duration_since(dt.with_timezone(&Utc)).num_milliseconds() <= 2500
+                    if now
+                        .signed_duration_since(dt.with_timezone(&Utc))
+                        .num_milliseconds()
+                        <= 2500
                     {
                         live_tps = last.tokens_per_sec;
                     }
@@ -359,7 +362,10 @@ impl TelemetryStore {
                 mode: j.mode.clone(),
                 summary: j.summary.clone(),
                 started_utc: j.started_utc,
-                elapsed_sec: now.signed_duration_since(j.started_utc).num_seconds().max(0),
+                elapsed_sec: now
+                    .signed_duration_since(j.started_utc)
+                    .num_seconds()
+                    .max(0),
                 live_tps: j.live_tps,
             })
             .collect();
@@ -480,8 +486,12 @@ impl TelemetryStore {
         mode_breakdown.sort_by_key(|a| std::cmp::Reverse(a.count));
         mode_breakdown.truncate(8);
 
-        let recent_jobs: Vec<TelemetryEvent> =
-            real_events.iter().rev().take(40).map(|e| (*e).clone()).collect();
+        let recent_jobs: Vec<TelemetryEvent> = real_events
+            .iter()
+            .rev()
+            .take(40)
+            .map(|e| (*e).clone())
+            .collect();
 
         StatsSnapshot {
             generated_utc: now,
@@ -571,15 +581,7 @@ const NON_COUNTABLE_SAVINGS_MODES: &[&str] = &[
 ];
 
 const NON_COUNTABLE_STATUS_PATTERNS: &[&str] = &[
-    "error",
-    "fail",
-    "fallback",
-    "timeout",
-    "cancel",
-    "escalat",
-    "oscillat",
-    "stopped",
-    "bypass",
+    "error", "fail", "fallback", "timeout", "cancel", "escalat", "oscillat", "stopped", "bypass",
     "skipped",
 ];
 
@@ -628,7 +630,10 @@ pub fn compute_net_cloud_tokens_saved(ev: &TelemetryEvent) -> i64 {
         } else {
             (ev.prompt_tokens - ev.cached_kv_tokens.unwrap_or(0).max(0)).max(0)
         };
-        let returned = ev.returned_cloud_tokens.unwrap_or(ev.completion_tokens).max(0);
+        let returned = ev
+            .returned_cloud_tokens
+            .unwrap_or(ev.completion_tokens)
+            .max(0);
         return (unique_ctx - returned).max(0);
     }
     (ev.prompt_tokens - ev.completion_tokens.max(0)).max(0)
@@ -653,9 +658,12 @@ fn append_line_utf8(path: &Path, line: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
-    f.write_all(line.as_bytes())?;
-    f.flush()
+    let lock_path = path.with_extension("jsonl.lock");
+    with_file_lock(&lock_path, || {
+        let mut f = OpenOptions::new().create(true).append(true).open(path)?;
+        f.write_all(line.as_bytes())?;
+        f.flush()
+    })
 }
 
 /// Returns the live host local timezone offset from UTC in seconds (zero hardcoded offsets).
@@ -708,10 +716,7 @@ mod a09_tests {
         append_line_utf8(&path, &(serde_json::to_string(&ev1).unwrap() + "\n")).unwrap();
         assert_eq!(store.all_events().len(), 1);
         let len_after_1 = fs::metadata(&path).unwrap().len();
-        assert_eq!(
-            store.inner.lock().unwrap().last_file_len,
-            Some(len_after_1)
-        );
+        assert_eq!(store.inner.lock().unwrap().last_file_len, Some(len_after_1));
 
         // Append second line -> incremental seek picks up ONLY ev2
         append_line_utf8(&path, &(serde_json::to_string(&ev2).unwrap() + "\n")).unwrap();

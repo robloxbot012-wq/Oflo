@@ -155,3 +155,25 @@ def test_pending_delta_is_claimed_exactly_once(tmp_path):
     assert "4 files, 9 nodes, 7 edges" in first
     assert consume_pending_delta(repo, "cursor", budget=300) == ""
     assert not pending_delta_path(repo, "cursor").exists()
+
+
+def test_pending_delta_concurrent_records_merge_full_range(tmp_path):
+    import threading
+
+    repo = str(tmp_path)
+    barrier = threading.Barrier(8)
+
+    def _writer(start: int) -> None:
+        barrier.wait()
+        record_pending_delta(
+            repo, "cursor", from_rev=start, to_rev=start + 1, epoch_id="e1", epoch_mismatch=False
+        )
+
+    threads = [threading.Thread(target=_writer, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    stored = json.loads(pending_delta_path(repo, "cursor").read_text(encoding="utf-8"))
+    assert stored["from_rev"] == 0
+    assert stored["to_rev"] == 8

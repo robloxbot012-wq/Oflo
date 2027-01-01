@@ -3011,38 +3011,49 @@ impl WorkerAgent {
     }
 
     /// Stops every active GPU child / guard immediately (single-tenant VRAM release <= 2s).
+    /// Handles are taken under the mutex, then shutdown runs unlocked so heartbeat/directive
+    /// paths can still renew or observe state while a guard task winds down.
     pub async fn stop_active_workload(&self) {
-        {
+        let (slot_guard, rpc_guard, mut rpc_child, mut python_child, mut container_child, container_name, container_token_file) = {
             let mut h = self.handles.lock().await;
-            if let Some(sg) = h.slot_guard.take() {
-                sg.shutdown().await;
-            }
-            if let Some(rg) = h.rpc_guard.take() {
-                rg.shutdown().await;
-            }
-            if let Some(mut c) = h.rpc_child.take() {
-                c.terminate_now();
-            }
-            if let Some(mut p) = h.python_child.take() {
-                p.terminate_now();
-            }
             h.python_started_at = None;
-            if let Some(mut c) = h.container_child.take() {
-                c.terminate_now();
-            }
-            if let Some(cname) = h.container_name.take() {
-                let launcher = Arc::clone(
-                    &self
-                        .container_launcher
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()),
-                );
-                launcher.cleanup_container(&cname);
-            }
-            if let Some(tok_file) = h.container_token_file.take() {
-                let _ = fs::remove_file(tok_file);
-            }
             h.container_started_at = None;
+            (
+                h.slot_guard.take(),
+                h.rpc_guard.take(),
+                h.rpc_child.take(),
+                h.python_child.take(),
+                h.container_child.take(),
+                h.container_name.take(),
+                h.container_token_file.take(),
+            )
+        };
+        if let Some(sg) = slot_guard {
+            sg.shutdown().await;
+        }
+        if let Some(rg) = rpc_guard {
+            rg.shutdown().await;
+        }
+        if let Some(c) = rpc_child.as_mut() {
+            c.terminate_now();
+        }
+        if let Some(p) = python_child.as_mut() {
+            p.terminate_now();
+        }
+        if let Some(c) = container_child.as_mut() {
+            c.terminate_now();
+        }
+        if let Some(cname) = container_name {
+            let launcher = Arc::clone(
+                &self
+                    .container_launcher
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+            launcher.cleanup_container(&cname);
+        }
+        if let Some(tok_file) = container_token_file {
+            let _ = fs::remove_file(tok_file);
         }
         set_training_keep_awake(false);
         *self.active_work_unit.lock().unwrap_or_else(|e| e.into_inner()) = WorkUnitSpec::Standby;

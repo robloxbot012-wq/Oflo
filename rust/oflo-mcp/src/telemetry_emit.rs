@@ -1,5 +1,5 @@
 use chrono::Utc;
-use oflo_core::{ModelPricingService, OfloConfigStore, TelemetryEvent};
+use oflo_core::{with_file_lock, ModelPricingService, OfloConfigStore, TelemetryEvent};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -216,7 +216,13 @@ pub fn detect_caller_platform(explicit: &str) -> String {
     let term_prog = env_non_empty("TERM_PROGRAM")
         .unwrap_or_default()
         .to_ascii_lowercase();
-    for k in ["GROK_SESSION_ID", "GROK_AGENT_ID", "GROK_CLI", "GROK_BUILD", "XAI_AGENT"] {
+    for k in [
+        "GROK_SESSION_ID",
+        "GROK_AGENT_ID",
+        "GROK_CLI",
+        "GROK_BUILD",
+        "XAI_AGENT",
+    ] {
         if env_non_empty(k).is_some() {
             return "grok".into();
         }
@@ -390,7 +396,11 @@ pub fn detect_caller_chat_id(explicit: &str, caller_harness: &str) -> String {
         "codex" => &["CODEX_THREAD_ID", "CODEX_SESSION_ID"],
         "windsurf" => &["WINDSURF_SESSION_ID"],
         "cline" => &["CLINE_TASK_ID", "CLINE_SESSION_ID"],
-        "roocode" => &["ROOCODE_TASK_ID", "ROOCODE_SESSION_ID", "ROO_CODE_SESSION_ID"],
+        "roocode" => &[
+            "ROOCODE_TASK_ID",
+            "ROOCODE_SESSION_ID",
+            "ROO_CODE_SESSION_ID",
+        ],
         "kilocode" => &[
             "KILOCODE_TASK_ID",
             "KILOCODE_SESSION_ID",
@@ -809,26 +819,29 @@ impl TelemetryEmitter {
                 );
             }
             if let Ok(line) = serde_json::to_string(&val) {
-                if let Ok(mut f) = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(sd.join("telemetry.jsonl"))
-                {
-                    let _ = writeln!(f, "{line}");
-                }
+                let tel_path = sd.join("telemetry.jsonl");
+                let _ = with_file_lock(&sd.join("telemetry.jsonl.lock"), || {
+                    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&tel_path)
+                    {
+                        let _ = writeln!(f, "{line}");
+                    }
+                });
             }
         }
         let usage_line = format!(
             "{}\t{}\t{}\t{}\t{}\t{}\n",
             ev.ts, ev.source_host, ev.target_host, usage_mode, in_bytes, out_bytes
         );
-        if let Ok(mut f) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(sd.join("usage.log"))
-        {
-            let _ = f.write_all(usage_line.as_bytes());
-        }
+        let usage_path = sd.join("usage.log");
+        let _ = with_file_lock(&sd.join("usage.log.lock"), || {
+            if let Ok(mut f) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&usage_path)
+            {
+                let _ = f.write_all(usage_line.as_bytes());
+            }
+        });
         let is_llm = matches!(ev.tier.as_str(), "local-llm" | "cache-hit");
         self.touch_session_files(is_llm);
     }

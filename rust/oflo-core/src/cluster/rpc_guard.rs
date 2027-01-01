@@ -242,7 +242,13 @@ impl RpcGuardHandle {
         let mut next = self.policy_tx.borrow().clone();
         next.shutdown = true;
         let _ = self.policy_tx.send(next);
-        let _ = self.task.await;
+        let abort_h = self.task.abort_handle();
+        if tokio::time::timeout(Duration::from_secs(2), self.task)
+            .await
+            .is_err()
+        {
+            abort_h.abort();
+        }
     }
 }
 

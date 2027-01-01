@@ -90,8 +90,15 @@ impl LanPairingManager {
     }
 
     pub fn get_active_pin_info_at(&self, now: DateTime<Utc>) -> ActivePinInfo {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        expire_pin_if_needed(&mut st, now);
+        let (active_pin, pin_expires_at, failed_claim_count) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            expire_pin_if_needed(&mut st, now);
+            (
+                st.active_pin.clone(),
+                st.pin_expires_at,
+                st.failed_claim_count,
+            )
+        };
         let cfg = self.config_store.load();
         let lan_ips = if crate::config::allows_wired_link_local(&cfg) {
             let eff_mode = if cfg.cluster.transport_mode.allows_wired_link_local() {
@@ -103,12 +110,12 @@ impl LanPairingManager {
         } else {
             lan_policy::get_local_lan_ips()
         };
-        match &st.active_pin {
+        match active_pin {
             Some(pin) => ActivePinInfo {
                 active: true,
-                pin: pin.clone(),
-                expires_at_utc: st.pin_expires_at,
-                remaining_attempts: MAX_TOTAL_FAILED_CLAIMS.saturating_sub(st.failed_claim_count),
+                pin,
+                expires_at_utc: pin_expires_at,
+                remaining_attempts: MAX_TOTAL_FAILED_CLAIMS.saturating_sub(failed_claim_count),
                 lan_ips,
             },
             None => ActivePinInfo {
@@ -160,7 +167,11 @@ impl LanPairingManager {
             expires_at_utc: expires_at,
             lan_ips,
             host_name: cfg.machine_name,
-            monitor_port: if monitor_port > 0 { monitor_port } else { 11435 },
+            monitor_port: if monitor_port > 0 {
+                monitor_port
+            } else {
+                11435
+            },
             router_port: if router_port > 0 { router_port } else { 11434 },
         }
     }
@@ -237,7 +248,9 @@ impl LanPairingManager {
             return PairClaimResult {
                 outcome: PairClaimOutcome::RateLimited,
                 status_code: 429,
-                error: format!("Too many pairing attempts from {ip_key}. Try again in {retry_after}s."),
+                error: format!(
+                    "Too many pairing attempts from {ip_key}. Try again in {retry_after}s."
+                ),
                 response: None,
                 paired_client: None,
                 retry_after_seconds: Some(retry_after),
@@ -263,7 +276,8 @@ impl LanPairingManager {
             return PairClaimResult {
                 outcome: PairClaimOutcome::PinExpired,
                 status_code: 401,
-                error: "Pairing PIN expired. Generate a new 6-digit PIN on the Host PC.".to_string(),
+                error: "Pairing PIN expired. Generate a new 6-digit PIN on the Host PC."
+                    .to_string(),
                 response: None,
                 paired_client: None,
                 retry_after_seconds: None,
@@ -302,17 +316,6 @@ impl LanPairingManager {
         st.pin_expires_at = None;
         st.failed_claim_count = 0;
 
-        let mut token = self
-            .config_store
-            .ensure_host_auth_token()
-            .unwrap_or_default();
-        if token.len() < 64 {
-            token = self
-                .config_store
-                .rotate_host_auth_token()
-                .unwrap_or_default();
-        }
-
         let mut norm_client = if client_name.trim().is_empty() {
             ip_key.clone()
         } else {
@@ -323,7 +326,22 @@ impl LanPairingManager {
         }
 
         let record = upsert_paired_client(&mut st.paired_clients, &norm_client, &ip_key, now);
-        save_paired_clients(&self.paired_clients_path, &st.paired_clients);
+        let paired_snapshot = st.paired_clients.clone();
+        drop(st);
+
+        // Token issuance, disk persist, and NIC enumeration stay outside `state` so a
+        // concurrent config-store lock cannot invert with this pairing mutex.
+        let mut token = self
+            .config_store
+            .ensure_host_auth_token()
+            .unwrap_or_default();
+        if token.len() < 64 {
+            token = self
+                .config_store
+                .rotate_host_auth_token()
+                .unwrap_or_default();
+        }
+        save_paired_clients(&self.paired_clients_path, &paired_snapshot);
 
         let host_lan_ip = resolve_host_lan_ip_for_client(norm_ip);
         let mut host_lan_ips = lan_policy::get_local_cluster_ips(
@@ -344,7 +362,11 @@ impl LanPairingManager {
             lan_ip: host_lan_ip,
             lan_ips: host_lan_ips,
             router_port: if router_port > 0 { router_port } else { 11434 },
-            monitor_port: if monitor_port > 0 { monitor_port } else { 11435 },
+            monitor_port: if monitor_port > 0 {
+                monitor_port
+            } else {
+                11435
+            },
             paired_at_utc: now,
             config: cfg,
         };
@@ -433,7 +455,10 @@ impl LanPairingManager {
         let mut updated = false;
         for client in &mut st.paired_clients {
             if client.remote_ip.eq_ignore_ascii_case(&ip_str)
-                && now.signed_duration_since(client.last_seen_utc).num_seconds() >= 30
+                && now
+                    .signed_duration_since(client.last_seen_utc)
+                    .num_seconds()
+                    >= 30
             {
                 client.last_seen_utc = now;
                 updated = true;

@@ -217,6 +217,28 @@ pub fn save_session_cursor_in(auto_home: &Path, cursor: &SessionCursor) {
     }
 }
 
+fn session_cursor_lock_path(
+    auto_home: &Path,
+    host: &str,
+    project_id: &str,
+    conversation_id: &str,
+) -> PathBuf {
+    cursor_file_path_in(auto_home, host, project_id, conversation_id).with_extension("lock")
+}
+
+fn with_session_cursor_lock<T>(
+    auto_home: &Path,
+    host: &str,
+    project_id: &str,
+    conversation_id: &str,
+    f: impl FnOnce() -> T,
+) -> T {
+    oflo_core::with_file_lock(
+        &session_cursor_lock_path(auto_home, host, project_id, conversation_id),
+        f,
+    )
+}
+
 fn resolve_python() -> String {
     let repo = find_jstack_root();
     if let Some((path, _)) = oflo_core::python_env::resolve_graphify_python(&repo, None) {
@@ -1031,11 +1053,13 @@ pub fn evaluate_warm_graphify_event_with_home(
             false
         };
         if queried {
-            let mut cursor = load_session_cursor_in(auto_home, host, &project_id, &conv_id, &repo_root_str);
-            if !cursor.turn_graph_queried {
-                cursor.turn_graph_queried = true;
-                save_session_cursor_in(auto_home, &cursor);
-            }
+            with_session_cursor_lock(auto_home, host, &project_id, &conv_id, || {
+                let mut cursor = load_session_cursor_in(auto_home, host, &project_id, &conv_id, &repo_root_str);
+                if !cursor.turn_graph_queried {
+                    cursor.turn_graph_queried = true;
+                    save_session_cursor_in(auto_home, &cursor);
+                }
+            });
         }
         return Some("{}".to_string());
     }
@@ -1054,6 +1078,7 @@ pub fn evaluate_warm_graphify_event_with_home(
         if is_read && is_narrow_read_args(obj) {
             return Some(fail_open_json(host, event).to_string());
         }
+        return with_session_cursor_lock(auto_home, host, &project_id, &conv_id, || {
         let mut cursor = load_session_cursor_in(auto_home, host, &project_id, &conv_id, &repo_root_str);
         if cursor.turn_graph_queried {
             return Some(fail_open_json(host, event).to_string());
@@ -1148,6 +1173,7 @@ pub fn evaluate_warm_graphify_event_with_home(
             dec.payload
         );
         return Some(encode_guard_deny_output(host, &reason));
+        })
     }
 
     let Some(reader) =
@@ -1165,15 +1191,17 @@ pub fn evaluate_warm_graphify_event_with_home(
             reader.stats().revision
         };
         let dec = evaluate_warm_session_seed(&reader, DEFAULT_NET_TOKEN_MARGIN, Some(&ledger));
-        let mut cursor = load_session_cursor_in(auto_home, host, &project_id, &conv_id, &repo_root_str);
-        cursor.epoch_id = epoch_id;
-        cursor.seed_injected = true;
-        cursor.last_seen_revision = rev;
-        cursor.last_structural_hash = struct_hash;
-        cursor.turn_full_code_reads = 0;
-        cursor.turn_graph_queried = false;
-        cursor.last_denied_key.clear();
-        save_session_cursor_in(auto_home, &cursor);
+        with_session_cursor_lock(auto_home, host, &project_id, &conv_id, || {
+            let mut cursor = load_session_cursor_in(auto_home, host, &project_id, &conv_id, &repo_root_str);
+            cursor.epoch_id = epoch_id;
+            cursor.seed_injected = true;
+            cursor.last_seen_revision = rev;
+            cursor.last_structural_hash = struct_hash;
+            cursor.turn_full_code_reads = 0;
+            cursor.turn_graph_queried = false;
+            cursor.last_denied_key.clear();
+            save_session_cursor_in(auto_home, &cursor);
+        });
         let text = if dec.action != CueTier::Suppress {
             dec.payload.as_str()
         } else {
@@ -1193,6 +1221,7 @@ pub fn evaluate_warm_graphify_event_with_home(
         } else {
             reader.stats().revision
         };
+        return with_session_cursor_lock(auto_home, host, &project_id, &conv_id, || {
         let mut cursor = load_session_cursor_in(auto_home, host, &project_id, &conv_id, &repo_root_str);
         let counters_dirty = cursor.turn_full_code_reads != 0
             || cursor.turn_graph_queried
@@ -1243,6 +1272,7 @@ pub fn evaluate_warm_graphify_event_with_home(
             ""
         };
         return Some(encode_inject_output(host, "turn_start", text));
+        })
     }
 
     Some(fail_open_json(host, event).to_string())

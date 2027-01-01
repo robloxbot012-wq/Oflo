@@ -43,11 +43,37 @@ impl Drop for CrossProcessLockGuard {
     }
 }
 
+fn parse_config_lock_pid(lock_path: &Path) -> Option<u32> {
+    let raw = fs::read_to_string(lock_path).ok()?;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let candidate = trimmed.strip_prefix("pid=").unwrap_or(trimmed).trim();
+        if let Ok(pid) = candidate.parse::<u32>() {
+            if pid > 0 {
+                return Some(pid);
+            }
+        }
+    }
+    None
+}
+
+fn should_reap_config_lock(lock_path: &Path) -> bool {
+    if let Some(pid) = parse_config_lock_pid(lock_path) {
+        // Never steal a lock still held by a live process, even if the save is slow.
+        return pid != std::process::id() && !resilience::is_pid_alive(pid);
+    }
+    fs::metadata(lock_path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
+        .is_some_and(|age| age > Duration::from_secs(15))
+}
+
 fn acquire_cross_process_lock(lock_path: &Path) -> Option<CrossProcessLockGuard> {
     if let Some(parent) = lock_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let deadline = Instant::now() + Duration::from_millis(600);
+    let deadline = Instant::now() + Duration::from_millis(2000);
     loop {
         match fs::OpenOptions::new()
             .create_new(true)
@@ -56,23 +82,16 @@ fn acquire_cross_process_lock(lock_path: &Path) -> Option<CrossProcessLockGuard>
         {
             Ok(mut f) => {
                 use std::io::Write;
-                let _ = write!(f, "{}", std::process::id());
+                let _ = writeln!(f, "pid={}", std::process::id());
+                let _ = f.flush();
                 return Some(CrossProcessLockGuard {
                     lock_path: lock_path.to_path_buf(),
                 });
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                if let Ok(meta) = fs::metadata(lock_path) {
-                    if let Ok(modified) = meta.modified() {
-                        if SystemTime::now()
-                            .duration_since(modified)
-                            .unwrap_or_default()
-                            > Duration::from_secs(10)
-                        {
-                            let _ = fs::remove_file(lock_path);
-                            continue;
-                        }
-                    }
+                if should_reap_config_lock(lock_path) {
+                    let _ = fs::remove_file(lock_path);
+                    continue;
                 }
                 if Instant::now() >= deadline {
                     return None;
@@ -366,7 +385,12 @@ impl OfloConfigStore {
         project_compat_files: bool,
     ) -> io::Result<ConfigSaveResult> {
         let _guard = self.gate.lock().unwrap_or_else(|e| e.into_inner());
-        let _xproc = acquire_cross_process_lock(&self.config_lock_path);
+        let Some(_xproc) = acquire_cross_process_lock(&self.config_lock_path) else {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "oflo-config.json.lock is held by another live process",
+            ));
+        };
         let prev = self.load_unlocked();
         let mut candidate = Self::sanitize(config, prev.as_ref());
         candidate.schema_version = 2;
@@ -430,6 +454,12 @@ impl OfloConfigStore {
 
     pub fn save_secrets(&self, secrets: &OfloSecrets) -> io::Result<()> {
         let _guard = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(_xproc) = acquire_cross_process_lock(&self.config_lock_path) else {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "oflo-config.json.lock is held by another live process",
+            ));
+        };
         dpapi::save_secrets_file(&self.secrets_path, secrets)?;
         if let Ok(mut cache) = self.secrets_cache.lock() {
             *cache = Some((self.secrets_file_sig(), secrets.clone()));
@@ -443,6 +473,12 @@ impl OfloConfigStore {
 
     pub fn ensure_host_auth_token(&self) -> io::Result<String> {
         let _guard = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(_xproc) = acquire_cross_process_lock(&self.config_lock_path) else {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "oflo-config.json.lock is held by another live process",
+            ));
+        };
         let mut sec = dpapi::load_secrets_file(&self.secrets_path);
         if sec.host_auth_token.trim().len() >= 32 {
             if let Ok(mut cache) = self.secrets_cache.lock() {
@@ -481,6 +517,12 @@ impl OfloConfigStore {
 
     pub fn rotate_host_auth_token(&self) -> io::Result<String> {
         let _guard = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(_xproc) = acquire_cross_process_lock(&self.config_lock_path) else {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "oflo-config.json.lock is held by another live process",
+            ));
+        };
         self.rotate_host_auth_token_unlocked()
     }
 
@@ -2477,4 +2519,36 @@ mod cluster_config_tests {
         let disk_raw = fs::read_to_string(store.config_path()).unwrap();
         assert!(serde_json::from_str::<serde_json::Value>(&disk_raw).is_ok());
     }
+
+    #[test]
+    fn config_save_does_not_steal_live_cross_process_lock() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let store = OfloConfigStore::new(&state_dir, None);
+        let mut cfg = store.load();
+        cfg.machine_name = "LOCK-HOLDER".to_string();
+        store.save(cfg, false).unwrap();
+
+        let lock_path = state_dir.join("oflo-config.json.lock");
+        fs::write(&lock_path, format!("pid={}\n", std::process::id())).unwrap();
+        // Age the lockfile past the old 10s mtime steal window.
+        let stale = std::time::SystemTime::now() - Duration::from_secs(30);
+        let _ = filetime_set_modified(&lock_path, stale);
+
+        let mut next = store.load();
+        next.machine_name = "SHOULD-NOT-WRITE".to_string();
+        let err = store
+            .save(next, false)
+            .expect_err("live lock must not be stolen");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(store.load().machine_name, "LOCK-HOLDER");
+        let _ = fs::remove_file(&lock_path);
+    }
+}
+
+#[cfg(test)]
+fn filetime_set_modified(path: &Path, when: std::time::SystemTime) {
+    let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.set_modified(when).unwrap();
 }

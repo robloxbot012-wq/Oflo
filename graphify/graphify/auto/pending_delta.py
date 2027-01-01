@@ -6,11 +6,21 @@ advanced past. An on-demand caller can claim that range exactly once via
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import random
 import secrets
 import time
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
 
 from graphify.auto.config import (
     _WIN_RETRY_ERRNOS,
@@ -28,6 +38,33 @@ def pending_delta_path(repo_root: str | Path, host: HostKind) -> Path:
     return graphify_out_dir(repo_root) / f".auto_pending_delta.{host}.json"
 
 
+@contextlib.contextmanager
+def _pending_delta_lock(repo_root: str | Path, host: HostKind):
+    path = pending_delta_path(repo_root, host)
+    lock_path = path.with_name(path.name + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(lock_path, "a+b")
+    locked = False
+    try:
+        if fcntl is not None:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            locked = True
+        elif msvcrt is not None:
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+            locked = True
+        yield
+    finally:
+        if locked:
+            with contextlib.suppress(OSError):
+                if fcntl is not None:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                elif msvcrt is not None:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        fh.close()
+
+
 def record_pending_delta(
     repo_root: str,
     host: HostKind,
@@ -38,32 +75,33 @@ def record_pending_delta(
     epoch_mismatch: bool,
 ) -> None:
     path = pending_delta_path(repo_root, host)
-    prev = read_json_resilient(path)
-    if prev:
-        try:
-            prev_from = int(prev.get("from_rev") or 0)
-            prev_to = int(prev.get("to_rev") or 0)
-        except (ValueError, TypeError):
-            prev_from = from_rev
-            prev_to = to_rev
-        from_rev = min(from_rev, prev_from)
-        to_rev = max(to_rev, prev_to)
-        epoch_mismatch = (
-            epoch_mismatch
-            or bool(prev.get("epoch_mismatch"))
-            or str(prev.get("epoch_id") or "") != epoch_id
+    with _pending_delta_lock(repo_root, host):
+        prev = read_json_resilient(path)
+        if prev:
+            try:
+                prev_from = int(prev.get("from_rev") or 0)
+                prev_to = int(prev.get("to_rev") or 0)
+            except (ValueError, TypeError):
+                prev_from = from_rev
+                prev_to = to_rev
+            from_rev = min(from_rev, prev_from)
+            to_rev = max(to_rev, prev_to)
+            epoch_mismatch = (
+                epoch_mismatch
+                or bool(prev.get("epoch_mismatch"))
+                or str(prev.get("epoch_id") or "") != epoch_id
+            )
+        write_json_atomic_stdlib(
+            path,
+            {
+                "from_rev": from_rev,
+                "to_rev": to_rev,
+                "epoch_id": epoch_id,
+                "epoch_mismatch": epoch_mismatch,
+                "updated_at": time.time(),
+            },
+            compact=True,
         )
-    write_json_atomic_stdlib(
-        path,
-        {
-            "from_rev": from_rev,
-            "to_rev": to_rev,
-            "epoch_id": epoch_id,
-            "epoch_mismatch": epoch_mismatch,
-            "updated_at": time.time(),
-        },
-        compact=True,
-    )
 
 
 def consume_pending_delta(repo_root: str, host: HostKind, *, budget: int) -> str:
@@ -72,24 +110,25 @@ def consume_pending_delta(repo_root: str, host: HostKind, *, budget: int) -> str
     claim = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.claim")
     delay = 0.015
     claimed = False
-    for attempt in range(6):
-        try:
-            os.replace(path, claim)
-            claimed = True
-            break
-        except FileNotFoundError:
+    with _pending_delta_lock(repo_root, host):
+        for attempt in range(6):
+            try:
+                os.replace(path, claim)
+                claimed = True
+                break
+            except FileNotFoundError:
+                return ""
+            except PermissionError as exc:
+                winerr = getattr(exc, "winerror", None)
+                if os.name == "nt" and winerr in _WIN_RETRY_ERRNOS and attempt < 5:
+                    time.sleep(delay + random.uniform(0, 0.008))
+                    delay = min(delay * 1.5, 0.08)
+                    continue
+                return ""
+            except OSError:
+                return ""
+        if not claimed:
             return ""
-        except PermissionError as exc:
-            winerr = getattr(exc, "winerror", None)
-            if os.name == "nt" and winerr in _WIN_RETRY_ERRNOS and attempt < 5:
-                time.sleep(delay + random.uniform(0, 0.008))
-                delay = min(delay * 1.5, 0.08)
-                continue
-            return ""
-        except OSError:
-            return ""
-    if not claimed:
-        return ""
     try:
         pending = read_json_resilient(claim) or {}
     finally:

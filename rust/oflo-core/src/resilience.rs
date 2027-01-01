@@ -476,10 +476,18 @@ pub fn read_json_or_restore_backup<T: DeserializeOwned>(path: &Path) -> Option<T
 // CachedJsonFile<T> (mtime + len cached with .bak self-healing)
 // ============================================================================
 
-type CachedEntry<T> = (Option<SystemTime>, u64, T);
+type CachedEntry<T> = (Option<SystemTime>, u64, u64, T);
 
-/// Thread-safe `(mtime, len)`-cached JSON file accessor backed by
+fn json_content_hash(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Thread-safe JSON file accessor cached by `(mtime, len, content hash)` and backed by
 /// [`read_json_or_restore_backup`] and [`write_json_atomic_with_backup`].
+/// Content hashing catches same-second rewrites that keep the same byte length.
 /// Cloning shares the underlying cache across clones.
 pub struct CachedJsonFile<T> {
     path: PathBuf,
@@ -521,14 +529,22 @@ impl<T> CachedJsonFile<T> {
         }
     }
 
-    /// Updates the in-memory cache with `value` keyed to the file's current `(mtime, len)`.
+    /// Updates the in-memory cache with `value` keyed to the file's current identity.
     pub fn store_cached(&self, value: T) {
-        if let Ok(meta) = fs::metadata(&self.path) {
-            let entry = (meta.modified().ok(), meta.len(), value);
-            *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(entry);
+        if let (Ok(meta), Ok(bytes)) = (fs::metadata(&self.path), fs::read(&self.path)) {
+            self.store_cached_sig(
+                value,
+                meta.modified().ok(),
+                meta.len(),
+                json_content_hash(&bytes),
+            );
         } else {
             self.invalidate();
         }
+    }
+
+    fn store_cached_sig(&self, value: T, mtime: Option<SystemTime>, len: u64, hash: u64) {
+        *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((mtime, len, hash, value));
     }
 }
 
@@ -545,13 +561,16 @@ impl<T: DeserializeOwned + Clone> CachedJsonFile<T> {
     where
         F: FnOnce(T) -> T,
     {
-        if let Ok(meta) = fs::metadata(&self.path) {
+        let before = fs::metadata(&self.path).ok();
+        let bytes_before = fs::read(&self.path).ok();
+        if let (Some(ref meta), Some(ref bytes)) = (&before, &bytes_before) {
             let mtime = meta.modified().ok();
             let len = meta.len();
+            let hash = json_content_hash(bytes);
             {
                 let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some((cm, cl, ref cached)) = *guard {
-                    if cm == mtime && cl == len {
+                if let Some((cm, cl, ch, ref cached)) = *guard {
+                    if cm == mtime && cl == len && ch == hash {
                         return Some(cached.clone());
                     }
                 }
@@ -559,8 +578,25 @@ impl<T: DeserializeOwned + Clone> CachedJsonFile<T> {
         }
 
         let loaded = read_json_or_restore_backup::<T>(&self.path)?;
+        let after = fs::metadata(&self.path).ok();
+        let bytes_after = fs::read(&self.path).ok();
         let transformed = post_load(loaded);
-        self.store_cached(transformed.clone());
+        // Only publish the cache when the file identity stayed stable across the read.
+        // Stamping a post-read mtime onto bytes loaded before a concurrent writer finished
+        // would pin stale JSON until the next unrelated metadata change.
+        match (before, after, bytes_after) {
+            (Some(b), Some(a), Some(bytes))
+                if b.modified().ok() == a.modified().ok() && b.len() == a.len() =>
+            {
+                self.store_cached_sig(
+                    transformed.clone(),
+                    a.modified().ok(),
+                    a.len(),
+                    json_content_hash(&bytes),
+                );
+            }
+            _ => self.invalidate(),
+        }
         Some(transformed)
     }
 }
@@ -1405,6 +1441,35 @@ mod tests {
         let cached = CachedJsonFile::<SampleDoc>::new(&target);
         assert_eq!(cached.load_or_restore(), Some(v3.clone()));
         assert_eq!(cached.load_or_restore(), Some(v3));
+    }
+
+    #[test]
+    fn cached_json_file_reload_sees_concurrent_writer() {
+        let tmp = TempDir::new().unwrap();
+        let target = tmp.path().join("cache.json");
+        let v1 = SampleDoc {
+            version: 1,
+            name: "one".into(),
+        };
+        let v2 = SampleDoc {
+            version: 2,
+            name: "two".into(),
+        };
+        write_json_atomic_with_backup(&target, &v1).unwrap();
+        let cached = CachedJsonFile::<SampleDoc>::new(&target);
+        assert_eq!(cached.load_or_restore(), Some(v1));
+
+        let cached_reader = cached.clone();
+        let target_writer = target.clone();
+        let writer = std::thread::spawn(move || {
+            write_json_atomic_with_backup(&target_writer, &v2).unwrap();
+        });
+        writer.join().unwrap();
+        assert_eq!(
+            cached_reader.load_or_restore().map(|d| d.version),
+            Some(2),
+            "reader must observe the concurrent writer's document"
+        );
     }
 
     #[test]
