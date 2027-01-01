@@ -83,7 +83,64 @@ public sealed class OfloConfigStore
             _stream = stream;
         }
 
-        public static CrossProcessFileLock? TryAcquire(string lockPath, int timeoutMs = 600)
+        private static int? ParseLockPid(string lockPath)
+        {
+            try
+            {
+                if (!File.Exists(lockPath)) return null;
+                foreach (string line in File.ReadAllLines(lockPath))
+                {
+                    string trimmed = line.Trim();
+                    if (trimmed.Length == 0) continue;
+                    string candidate = trimmed.StartsWith("pid=", StringComparison.OrdinalIgnoreCase)
+                        ? trimmed.Substring(4).Trim()
+                        : trimmed;
+                    if (int.TryParse(candidate, out int pid) && pid > 0)
+                        return pid;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private static bool IsPidAlive(int pid)
+        {
+            if (pid <= 0) return false;
+            try
+            {
+                using var proc = Process.GetProcessById(pid);
+                return !proc.HasExited;
+            }
+            catch (ArgumentException)
+            {
+                return false;
+            }
+            catch
+            {
+                // Access denied / protected process: treat as still alive.
+                return true;
+            }
+        }
+
+        private static bool ShouldReapStaleLock(string lockPath)
+        {
+            int? pid = ParseLockPid(lockPath);
+            if (pid.HasValue)
+            {
+                return pid.Value != Environment.ProcessId && !IsPidAlive(pid.Value);
+            }
+            try
+            {
+                return File.Exists(lockPath)
+                    && (DateTime.UtcNow - File.GetLastWriteTimeUtc(lockPath)) > TimeSpan.FromSeconds(15);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static CrossProcessFileLock? TryAcquire(string lockPath, int timeoutMs = 2000)
         {
             try
             {
@@ -98,7 +155,7 @@ public sealed class OfloConfigStore
                 try
                 {
                     var fs = new FileStream(lockPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-                    byte[] pidBytes = Encoding.ASCII.GetBytes(Environment.ProcessId.ToString());
+                    byte[] pidBytes = Encoding.ASCII.GetBytes($"pid={Environment.ProcessId}\n");
                     fs.Write(pidBytes, 0, pidBytes.Length);
                     fs.Flush();
                     return new CrossProcessFileLock(lockPath, fs);
@@ -107,7 +164,7 @@ public sealed class OfloConfigStore
                 {
                     try
                     {
-                        if (File.Exists(lockPath) && (DateTime.UtcNow - File.GetLastWriteTimeUtc(lockPath)) > TimeSpan.FromSeconds(10))
+                        if (File.Exists(lockPath) && ShouldReapStaleLock(lockPath))
                         {
                             File.Delete(lockPath);
                             continue;
@@ -690,7 +747,11 @@ public sealed class OfloConfigStore
         bool changed;
         lock (_gate)
         {
-            using var _xproc = CrossProcessFileLock.TryAcquire(_configLockPath);
+            using var xproc = CrossProcessFileLock.TryAcquire(_configLockPath);
+            if (xproc == null)
+            {
+                throw new IOException($"Timed out waiting for config lock '{_configLockPath}'.");
+            }
             var prevRaw = File.Exists(_configPath) ? LoadUnsafe() : null;
             var prev = prevRaw != null ? Sanitize(prevRaw, null) : null;
 

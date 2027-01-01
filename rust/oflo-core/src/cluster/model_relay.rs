@@ -307,8 +307,7 @@ impl ModelRelayStore {
         let tmp_path = self.cache_dir.join("training-bundle.tar.tmp");
         write_ustar_archive(&tmp_path, &rel_files)?;
         let (sha256, byte_length) = streaming_file_sha256(&tmp_path)?;
-        if archive_path.exists() { let _ = fs::remove_file(&archive_path); }
-        fs::rename(&tmp_path, &archive_path)?;
+        crate::resilience::replace_file_atomic(&tmp_path, &archive_path)?;
         let pip_wheel_count = self.pip_wheel_dir.lock().unwrap_or_else(|e| e.into_inner())
             .as_ref().and_then(|d| fs::read_dir(d).ok())
             .map(|rd| rd.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "whl")).count())
@@ -368,10 +367,7 @@ impl ModelRelayStore {
                 return Err(format!("Failed hashing engine-bundle.tar: {e}"));
             }
         };
-        if archive_path.exists() {
-            let _ = fs::remove_file(&archive_path);
-        }
-        if let Err(e) = fs::rename(&tmp_path, &archive_path) {
+        if let Err(e) = crate::resilience::replace_file_atomic(&tmp_path, &archive_path) {
             let _ = fs::remove_file(&tmp_path);
             return Err(format!("Failed committing engine-bundle.tar: {e}"));
         }
@@ -873,11 +869,8 @@ impl ModelCacheManager {
         fs::create_dir_all(&self.root_dir)?;
         let idx = self.index.lock().unwrap_or_else(|e| e.into_inner());
         let json = serde_json::to_string_pretty(&*idx).map_err(|e| io::Error::other(e.to_string()))?;
-        let tmp = self.root_dir.join("cache-index.json.tmp");
         let dst = self.root_dir.join("cache-index.json");
-        fs::write(&tmp, json)?;
-        if dst.exists() { let _ = fs::remove_file(&dst); }
-        fs::rename(&tmp, &dst)?;
+        crate::resilience::write_atomic_str_safe(&dst, &json)?;
         Ok(())
     }
 }
@@ -988,8 +981,8 @@ pub async fn download_file_resumable<F: FnMut(u64, u64)>(
                     sha.eq_ignore_ascii_case(expected_sha256) && len == expected_total_bytes
                 });
         if already_complete {
-            if dest_path.exists() { let _ = fs::remove_file(dest_path); }
-            fs::rename(&part_path, dest_path).map_err(|e| e.to_string())?;
+            crate::resilience::replace_file_atomic(&part_path, dest_path)
+                .map_err(|e| e.to_string())?;
             on_progress(existing_len, expected_total_bytes);
             return Ok(existing_len);
         }
@@ -1064,8 +1057,7 @@ pub async fn download_file_resumable<F: FnMut(u64, u64)>(
             "SHA-256/length mismatch for '{url}': expected {expected_sha256} ({expected_total_bytes}B), got {actual_sha} ({actual_len}B)"
         ));
     }
-    if dest_path.exists() { let _ = fs::remove_file(dest_path); }
-    fs::rename(&part_path, dest_path).map_err(|e| e.to_string())?;
+    crate::resilience::replace_file_atomic(&part_path, dest_path).map_err(|e| e.to_string())?;
     Ok(actual_len)
 }
 

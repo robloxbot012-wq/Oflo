@@ -919,10 +919,7 @@ async fn run_download_job(
             continue;
         };
         let dst = final_dir.join(fname);
-        if dst.exists() {
-            let _ = fs::remove_file(&dst);
-        }
-        if let Err(e) = fs::rename(staged, &dst) {
+        if let Err(e) = crate::resilience::replace_file_atomic(staged, &dst) {
             // Roll back any already-promoted shards so the scanned folder never exposes partial state!
             for already in &promoted_paths {
                 let _ = fs::remove_file(already);

@@ -43,11 +43,42 @@ impl Drop for CrossProcessLockGuard {
     }
 }
 
+fn parse_config_lock_pid(lock_path: &Path) -> Option<u32> {
+    let raw = fs::read_to_string(lock_path).ok()?;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let candidate = trimmed
+            .strip_prefix("pid=")
+            .map(str::trim)
+            .unwrap_or(trimmed);
+        if let Ok(pid) = candidate.parse::<u32>() {
+            if pid > 0 {
+                return Some(pid);
+            }
+        }
+    }
+    None
+}
+
+fn should_reap_config_lock(lock_path: &Path) -> bool {
+    if let Some(pid) = parse_config_lock_pid(lock_path) {
+        return pid != std::process::id() && !resilience::is_pid_alive(pid);
+    }
+    fs::metadata(lock_path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
+        .is_some_and(|age| age > Duration::from_secs(15))
+}
+
 fn acquire_cross_process_lock(lock_path: &Path) -> Option<CrossProcessLockGuard> {
     if let Some(parent) = lock_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let deadline = Instant::now() + Duration::from_millis(600);
+    let deadline = Instant::now() + Duration::from_millis(2000);
     loop {
         match fs::OpenOptions::new()
             .create_new(true)
@@ -56,23 +87,16 @@ fn acquire_cross_process_lock(lock_path: &Path) -> Option<CrossProcessLockGuard>
         {
             Ok(mut f) => {
                 use std::io::Write;
-                let _ = write!(f, "{}", std::process::id());
+                let _ = writeln!(f, "pid={}", std::process::id());
+                let _ = f.flush();
                 return Some(CrossProcessLockGuard {
                     lock_path: lock_path.to_path_buf(),
                 });
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                if let Ok(meta) = fs::metadata(lock_path) {
-                    if let Ok(modified) = meta.modified() {
-                        if SystemTime::now()
-                            .duration_since(modified)
-                            .unwrap_or_default()
-                            > Duration::from_secs(10)
-                        {
-                            let _ = fs::remove_file(lock_path);
-                            continue;
-                        }
-                    }
+                if should_reap_config_lock(lock_path) {
+                    let _ = fs::remove_file(lock_path);
+                    continue;
                 }
                 if Instant::now() >= deadline {
                     return None;
@@ -366,7 +390,15 @@ impl OfloConfigStore {
         project_compat_files: bool,
     ) -> io::Result<ConfigSaveResult> {
         let _guard = self.gate.lock().unwrap_or_else(|e| e.into_inner());
-        let _xproc = acquire_cross_process_lock(&self.config_lock_path);
+        let _xproc = acquire_cross_process_lock(&self.config_lock_path).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "timed out waiting for config lock {}",
+                    self.config_lock_path.display()
+                ),
+            )
+        })?;
         let prev = self.load_unlocked();
         let mut candidate = Self::sanitize(config, prev.as_ref());
         candidate.schema_version = 2;
@@ -2476,5 +2508,46 @@ mod cluster_config_tests {
         // Primary on disk must now be valid JSON (not left corrupt!)
         let disk_raw = fs::read_to_string(store.config_path()).unwrap();
         assert!(serde_json::from_str::<serde_json::Value>(&disk_raw).is_ok());
+    }
+
+    #[test]
+    fn config_save_refuses_to_write_without_cross_process_lock() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let store = OfloConfigStore::new(&state_dir, None);
+
+        let mut cfg = store.load();
+        cfg.machine_name = "LOCK-OWNER".to_string();
+        store.save(cfg, false).unwrap();
+
+        // Hold the lock as this live process; a second save must fail closed
+        // instead of writing unlocked and losing concurrent updates.
+        let lock_path = state_dir.join("oflo-config.json.lock");
+        fs::write(&lock_path, format!("pid={}\n", std::process::id())).unwrap();
+
+        let mut contested = store.load();
+        contested.machine_name = "LOCK-CONTENDER".to_string();
+        let err = store.save(contested, false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(store.load().machine_name, "LOCK-OWNER");
+        let _ = fs::remove_file(&lock_path);
+    }
+
+    #[test]
+    fn config_save_reaps_dead_pid_lock_and_persists() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let store = OfloConfigStore::new(&state_dir, None);
+
+        let lock_path = state_dir.join("oflo-config.json.lock");
+        fs::write(&lock_path, "4294967290\n").unwrap();
+
+        let mut cfg = store.load();
+        cfg.machine_name = "REAPED-LOCK".to_string();
+        store.save(cfg, false).unwrap();
+        assert_eq!(store.load().machine_name, "REAPED-LOCK");
+        assert!(!lock_path.exists());
     }
 }
