@@ -751,7 +751,9 @@ def read_graph_json(path) -> dict:
                 row[field] = shared.setdefault(value, value)
         return row
 
-    return json.loads(Path(path).read_text(encoding="utf-8"), object_hook=share)
+    # utf-8-sig: a graph.json re-saved by Windows PowerShell 5.1 or Notepad
+    # carries a UTF-8 BOM that json.loads rejects as unexpected data.
+    return json.loads(Path(path).read_text(encoding="utf-8-sig"), object_hook=share)
 
 
 def consumed(rows: list):

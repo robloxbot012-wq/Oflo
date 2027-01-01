@@ -28,7 +28,7 @@ $DisplayVersion = '5.1.0-test.3'
 $PkgJson = Join-Path $RepoRoot 'package.json'
 if (Test-Path -LiteralPath $PkgJson) {
     try {
-        $parsedPkg = Get-Content -LiteralPath $PkgJson -Raw | ConvertFrom-Json
+        $parsedPkg = Get-Content -LiteralPath $PkgJson -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($parsedPkg.version) { $DisplayVersion = [string]$parsedPkg.version }
     } catch { }
 }

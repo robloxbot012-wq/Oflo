@@ -1261,7 +1261,7 @@ fn evaluate_read_guard(ev: &NormalizedEvent, policy: &HookPolicyContext<'_>) -> 
         let mut count: u64 = 0;
         let mut files = serde_json::Map::new();
         if let Ok(raw) = fs::read_to_string(&tracker_path) {
-            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            if let Ok(v) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
                 let upd = v.get("updatedAt").and_then(Value::as_i64).unwrap_or(0);
                 if now - upd <= LAST_CALL_TTL_MS {
                     count = v.get("count").and_then(Value::as_u64).unwrap_or(0);
@@ -1531,7 +1531,7 @@ fn evaluate_write_guard(ev: &NormalizedEvent, policy: &HookPolicyContext<'_>) ->
 
     let mut timestamps: Vec<i64> = fs::read_to_string(&tracker_path)
         .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|raw| serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')).ok())
         .and_then(|v| v.get("timestamps").and_then(Value::as_array).cloned())
         .map(|arr| {
             arr.into_iter()

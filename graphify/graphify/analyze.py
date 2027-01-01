@@ -208,8 +208,12 @@ def _is_concept_node(G: nx.Graph, node_id: str) -> bool:
     source = data.get("source_file", "")
     if not isinstance(source, str) or not source:
         return True
-    # Has no file extension → probably a concept label, not a real file
-    if "." not in source.split("/")[-1]:
+    # Has no file extension → probably a concept label, not a real file.
+    # Graphs loaded without build_from_json can still carry Windows separators
+    # (`src\\pkg\\Makefile`); take the basename after normalizing them so a dotted
+    # directory name cannot hide an extension-less file.
+    basename = source.replace("\\", "/").rsplit("/", 1)[-1]
+    if "." not in basename:
         return True
     return False
 

@@ -159,7 +159,7 @@ def _write_build_config(
         out_dir.mkdir(parents=True, exist_ok=True)
         path = out_dir / _BUILD_CONFIG_FILENAME
         try:
-            config = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+            config = json.loads(path.read_text(encoding="utf-8-sig")) if path.is_file() else {}
         except (OSError, json.JSONDecodeError):
             config = {}
         if not isinstance(config, dict):
@@ -180,7 +180,7 @@ def _read_build_excludes(out_dir: Path) -> list[str]:
     try:
         path = out_dir / _BUILD_CONFIG_FILENAME
         if path.is_file():
-            cfg = json.loads(path.read_text(encoding="utf-8"))
+            cfg = json.loads(path.read_text(encoding="utf-8-sig"))
             ex = cfg.get("excludes") if isinstance(cfg, dict) else None
             if isinstance(ex, list):
                 return [str(x) for x in ex if isinstance(x, str) and x]
@@ -194,7 +194,7 @@ def _read_build_gitignore(out_dir: Path) -> bool:
     try:
         path = out_dir / _BUILD_CONFIG_FILENAME
         if path.is_file():
-            cfg = json.loads(path.read_text(encoding="utf-8"))
+            cfg = json.loads(path.read_text(encoding="utf-8-sig"))
             if isinstance(cfg, dict) and isinstance(cfg.get("gitignore"), bool):
                 return cfg["gitignore"]
     except (OSError, json.JSONDecodeError):
@@ -211,7 +211,7 @@ def _read_build_code_only(out_dir: Path) -> bool:
     try:
         path = out_dir / _BUILD_CONFIG_FILENAME
         if path.is_file():
-            cfg = json.loads(path.read_text(encoding="utf-8"))
+            cfg = json.loads(path.read_text(encoding="utf-8-sig"))
             if isinstance(cfg, dict) and cfg.get("code_only") is True:
                 return True
     except (OSError, json.JSONDecodeError):

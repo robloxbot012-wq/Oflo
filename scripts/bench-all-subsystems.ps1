@@ -344,7 +344,7 @@ if ($subSet.Contains('S6')) {
 # Optional baseline comparison calculation
 $baselineMap = @{}
 if (-not [string]::IsNullOrWhiteSpace($BaselinePath) -and (Test-Path $BaselinePath)) {
-    $bObj = Get-Content -Path $BaselinePath -Raw | ConvertFrom-Json
+    $bObj = Get-Content -Path $BaselinePath -Raw -Encoding UTF8 | ConvertFrom-Json
     foreach ($rec in $bObj.records) {
         $baselineMap["$($rec.subsystem)::$($rec.operation)"] = $rec
     }

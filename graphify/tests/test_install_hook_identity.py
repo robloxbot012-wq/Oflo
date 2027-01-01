@@ -99,6 +99,31 @@ def test_uninstall_keeps_user_commands_and_unrelated_groups(tmp_path, name):
 
 
 @pytest.mark.parametrize("name", sorted(_INSTALLERS))
+def test_uninstall_reads_bom_prefixed_settings(tmp_path, name):
+    """PowerShell 5.1 / Notepad can rewrite settings.json with a UTF-8 BOM."""
+    install, uninstall, rel, section = _INSTALLERS[name]
+    project = tmp_path / "proj"
+    project.mkdir()
+
+    install(project)
+    settings_path = project / rel
+    settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    settings_path.write_bytes(b"\xef\xbb\xbf" + json.dumps(settings).encode("utf-8"))
+
+    uninstall(project)
+
+    after = settings_path.read_text(encoding="utf-8-sig")
+    assert "hook-guard" not in after and "hook-check" not in after, (
+        f"{name}: BOM-prefixed settings kept graphify hooks"
+    )
+    remaining = json.loads(after)
+    groups = remaining.get("hooks", {}).get(section, [])
+    assert not any(
+        _has_graphify(e) for g in groups if isinstance(g, dict) for e in g.get("hooks", [])
+    ), f"{name}: graphify hook entry survived BOM uninstall"
+
+
+@pytest.mark.parametrize("name", sorted(_INSTALLERS))
 def test_uninstall_survives_a_non_dict_entry(tmp_path, name):
     """#4359: a plain string in the hook array must not crash uninstall, and must
     be preserved (it is not graphify's)."""

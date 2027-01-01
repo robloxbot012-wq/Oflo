@@ -2777,4 +2777,35 @@ mod tests {
         assert_eq!(fs::read_to_string(&outside_file).unwrap(), "SAFE_OUTSIDE");
         srv.abort();
     }
+
+    #[test]
+    fn decode_source_bytes_handles_utf16_and_utf8_bom() {
+        let mut utf16 = vec![0xFF, 0xFE];
+        for unit in "fn hello() {}\n".encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(
+            crate::zero_llm::decode_source_bytes(&utf16),
+            "fn hello() {}\n"
+        );
+        let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
+        utf8_bom.extend_from_slice("fn hello() {}\n".as_bytes());
+        assert_eq!(
+            crate::zero_llm::decode_source_bytes(&utf8_bom),
+            "fn hello() {}\n"
+        );
+    }
+
+    #[test]
+    fn search_directory_finds_utf16_source() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("wide.rs");
+        let mut utf16 = vec![0xFF, 0xFE];
+        for unit in "pub fn unicode_needle() {}\n".encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(&path, utf16).unwrap();
+        let out = crate::zero_llm::search_directory(tmp.path(), "unicode_needle", 10).unwrap();
+        assert!(out.contains("unicode_needle"), "{out}");
+    }
 }

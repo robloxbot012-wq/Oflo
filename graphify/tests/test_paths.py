@@ -135,6 +135,16 @@ def test_is_absolute_any_platform_rejects_relative(path):
     assert is_absolute_any_platform(path) is False
 
 
+def test_read_graph_json_strips_utf8_bom(tmp_path):
+    from graphify.paths import read_graph_json
+
+    graph_path = tmp_path / "graph.json"
+    graph_path.write_bytes(b'\xef\xbb\xbf{"nodes":[],"links":[]}')
+    data = read_graph_json(graph_path)
+    assert data["nodes"] == []
+    assert data["links"] == []
+
+
 def test_is_absolute_any_platform_is_host_independent():
     """The whole point: the answer must not depend on which OS is running.
 

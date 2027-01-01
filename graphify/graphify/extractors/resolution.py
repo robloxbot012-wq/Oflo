@@ -164,7 +164,7 @@ def _read_tsconfig_aliases(tsconfig: Path, base_dir: Path, seen: set) -> dict[st
         return {}
     seen.add(str(tsconfig))
     try:
-        raw = tsconfig.read_text(encoding="utf-8")
+        raw = tsconfig.read_text(encoding="utf-8-sig")
     except Exception as e:
         print(f"  warning: could not read {tsconfig} ({type(e).__name__}: {e})", file=sys.stderr, flush=True)
         return {}
@@ -458,7 +458,7 @@ def _find_workspace_root(start_dir: Path) -> Path | None:
         package_json = candidate / "package.json"
         if package_json.is_file():
             try:
-                data = json.loads(package_json.read_text(encoding="utf-8"))
+                data = json.loads(package_json.read_text(encoding="utf-8-sig"))
             except Exception:
                 continue
             if "workspaces" in data:
@@ -502,7 +502,7 @@ def _workspace_globs(root: Path) -> list[str]:
 
     package_json = root / "package.json"
     try:
-        data = json.loads(package_json.read_text(encoding="utf-8"))
+        data = json.loads(package_json.read_text(encoding="utf-8-sig"))
     except Exception:
         return []
 
@@ -540,7 +540,7 @@ def _load_workspace_packages(start_dir: Path) -> dict[str, Path]:
             if not manifest.is_file():
                 continue
             try:
-                data = json.loads(manifest.read_text(encoding="utf-8"))
+                data = json.loads(manifest.read_text(encoding="utf-8-sig"))
             except Exception:
                 continue
             name = data.get("name")
@@ -706,7 +706,7 @@ def _package_entry_candidates(
     manifest = package_dir / "package.json"
     manifest_data: dict[str, Any] = {}
     try:
-        manifest_data = json.loads(manifest.read_text(encoding="utf-8"))
+        manifest_data = json.loads(manifest.read_text(encoding="utf-8-sig"))
     except Exception:
         pass
 
