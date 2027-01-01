@@ -80,6 +80,36 @@ public sealed class GitHubAuthService : IDisposable
 
     public string ApiBaseUrl => _apiBaseUrl;
 
+    /// <summary>
+    /// Allows only HTTPS GitHub device-login URLs (or the configured OAuth origin used in tests).
+    /// Rejects javascript:, file:, custom protocols, and unexpected hosts before the UI opens a browser.
+    /// </summary>
+    public static bool IsAllowedDeviceVerificationUri(string? uri, string? oauthBaseUrl = null)
+    {
+        if (string.IsNullOrWhiteSpace(uri)) return false;
+        if (!Uri.TryCreate(uri.Trim(), UriKind.Absolute, out Uri? parsed)) return false;
+        if (!string.Equals(parsed.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (!string.IsNullOrEmpty(parsed.UserInfo)) return false;
+
+        string host = parsed.Host;
+        if (host.Equals("github.com", StringComparison.OrdinalIgnoreCase)
+            || host.Equals("www.github.com", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(oauthBaseUrl)
+            && Uri.TryCreate(oauthBaseUrl.Trim(), UriKind.Absolute, out Uri? oauth)
+            && string.Equals(oauth.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
+            && host.Equals(oauth.Host, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
     public string? ResolveOAuthClientId()
     {
         if (!string.IsNullOrWhiteSpace(_clientIdOverride))
@@ -294,6 +324,9 @@ public sealed class GitHubAuthService : IDisposable
 
             if (string.IsNullOrWhiteSpace(deviceCode) || string.IsNullOrWhiteSpace(userCode))
                 return new DeviceFlowStartResult(false, "", "", "", 0, 0, "Invalid device flow response from GitHub.");
+
+            if (!IsAllowedDeviceVerificationUri(verUri, _oauthBaseUrl))
+                verUri = "https://github.com/login/device";
 
             return new DeviceFlowStartResult(true, deviceCode, userCode, verUri, expiresIn, interval);
         }

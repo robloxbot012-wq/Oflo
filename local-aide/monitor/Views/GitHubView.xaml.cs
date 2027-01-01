@@ -361,9 +361,9 @@ public partial class GitHubView : UserControl
             }
 
             _activeDeviceUserCode = start.UserCode;
-            _activeDeviceVerificationUrl = string.IsNullOrWhiteSpace(start.VerificationUri)
-                ? "https://github.com/login/device"
-                : start.VerificationUri;
+            _activeDeviceVerificationUrl = GitHubAuthService.IsAllowedDeviceVerificationUri(start.VerificationUri)
+                ? start.VerificationUri
+                : "https://github.com/login/device";
 
             DeviceFlowCodeText.Text = start.UserCode;
             DeviceFlowPollText.Text = $"Visit {_activeDeviceVerificationUrl} and enter {start.UserCode}...";
@@ -470,7 +470,10 @@ public partial class GitHubView : UserControl
     {
         try
         {
-            Process.Start(new ProcessStartInfo(_activeDeviceVerificationUrl) { UseShellExecute = true });
+            string url = GitHubAuthService.IsAllowedDeviceVerificationUri(_activeDeviceVerificationUrl)
+                ? _activeDeviceVerificationUrl
+                : "https://github.com/login/device";
+            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
         }
         catch (Exception ex)
         {

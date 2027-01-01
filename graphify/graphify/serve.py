@@ -4399,6 +4399,11 @@ def serve_http(
         ) from e
 
     api_key = (api_key or "").strip() or None
+    if host in ("0.0.0.0", "::", "") and not api_key:
+        raise SystemExit(
+            f"Refusing to bind {host or '0.0.0.0'} without an API key. "
+            "Set --api-key (or GRAPHIFY_API_KEY) before exposing the graph on the network."
+        )
 
     app = _build_http_app(
         graph_path,
@@ -4417,12 +4422,6 @@ def serve_http(
         f"graphify MCP server (streamable-http) on http://{display_host}:{port}{path} - {auth_note}",
         file=sys.stderr,
     )
-    if host in ("0.0.0.0", "::", "") and not api_key:
-        print(
-            f"WARNING: binding {host or '0.0.0.0'} with no api-key exposes the graph "
-            "unauthenticated on the network. Set --api-key (or GRAPHIFY_API_KEY).",
-            file=sys.stderr,
-        )
     uvicorn.run(app, host=host, port=port)
 
 

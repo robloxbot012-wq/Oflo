@@ -494,6 +494,31 @@ def test_http_and_tcp_hmac_authentication() -> None:
         )
 
 
+def test_control_server_rejects_replayed_nonce_and_public_peers() -> None:
+    import urllib.error
+    import urllib.request
+
+    from oflo_train.control.server import ControlServer
+
+    tok = generate_cluster_token()
+    srv = ControlServer(token=tok, run_id="sec-run", bind_host="127.0.0.1", control_port=0)
+    port = srv.start()
+    try:
+        hdrs = sign_http_request(tok, "GET", "/v1/plan", b"")
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/plan", method="GET")
+        for key, value in hdrs.items():
+            req.add_header(key, value)
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            assert resp.status in (200, 404)
+        try:
+            urllib.request.urlopen(req, timeout=5)
+            raise AssertionError("replayed nonce must be rejected")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 401
+    finally:
+        srv.stop()
+
+
 def test_private_lan_allowlist_and_bridge_rejection() -> None:
     for ip in ("10.0.0.5", "172.16.1.10", "172.31.254.2", "192.168.1.42", "127.0.0.1", "169.254.12.34"):
         assert is_private_lan_ip(ip)

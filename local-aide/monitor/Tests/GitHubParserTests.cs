@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Linq;
 using LocalAideMonitor.Models;
+using LocalAideMonitor.Services;
 using LocalAideMonitor.Services.Collectors;
 using Xunit;
 
@@ -106,5 +107,16 @@ public sealed class GitHubParserTests
         Assert.Contains(d7.DailyCadence, d => d.LocalDate == new DateOnly(2026, 12, 18) && d.Commits == 2);
         Assert.Contains(d7.DailyCadence, d => d.LocalDate == new DateOnly(2026, 12, 23) && d.Commits == 3);
         Assert.Contains(d7.TopRepos, r => r.NameWithOwner == "robloxbot012-wq/private-app" && r.Commits == 2);
+    }
+
+    [Fact]
+    public void DeviceVerificationUri_AllowsGithubHttpsOnly()
+    {
+        Assert.True(GitHubAuthService.IsAllowedDeviceVerificationUri("https://github.com/login/device"));
+        Assert.True(GitHubAuthService.IsAllowedDeviceVerificationUri("https://www.github.com/login/device"));
+        Assert.False(GitHubAuthService.IsAllowedDeviceVerificationUri("http://github.com/login/device"));
+        Assert.False(GitHubAuthService.IsAllowedDeviceVerificationUri("https://evil.example/login/device"));
+        Assert.False(GitHubAuthService.IsAllowedDeviceVerificationUri("javascript:alert(1)"));
+        Assert.False(GitHubAuthService.IsAllowedDeviceVerificationUri("file:///tmp/x"));
     }
 }
