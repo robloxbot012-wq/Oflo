@@ -193,7 +193,9 @@ def _canonical_stem(rel_path: str) -> str:
     base = normalize_rel_path(rel_path).rsplit("/", 1)[-1].lower()
     if "." in base:
         base = base.rsplit(".", 1)[0]
-    for suffix in (".test", ".spec", "_test", "_spec", "-test", "-spec", "tests", "test"):
+    # Require a separator before test/spec so ordinary names like contest.py
+    # and latest.py are not truncated to con/la and paired with unrelated files.
+    for suffix in (".test", ".spec", "_test", "_spec", "-test", "-spec", "_tests", "-tests"):
         if base.endswith(suffix) and len(base) > len(suffix) + 1:
             base = base[: -len(suffix)]
             break

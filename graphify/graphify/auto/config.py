@@ -89,21 +89,42 @@ def is_windows_store_python(exe_path: str | Path) -> bool:
 
 
 def resolve_real_python(preferred: str | None = None) -> str:
+    """Return a runnable interpreter path for hooks and detached workers.
+
+    Windows Store aliases are resolved with realpath so `-m graphify` can run.
+    Virtualenv and other launcher shims are kept as invoked: following those
+    symlinks drops to the base interpreter and loses that environment's
+    site-packages, so the Auto-Graphify worker cannot import graphify.
+    """
     candidates: list[str] = []
     if preferred:
         candidates.append(preferred)
     if sys.executable:
         candidates.append(sys.executable)
     for cand in candidates:
-        try:
-            real = os.path.realpath(cand)
-        except OSError:
-            real = cand
-        if real and os.path.isfile(real) and not is_windows_store_python(real):
-            return real
+        resolved = _usable_python_path(cand)
+        if resolved:
+            return resolved
     if sys.executable:
-        return os.path.realpath(sys.executable)
+        return sys.executable
     return "python"
+
+
+def _usable_python_path(cand: str) -> str | None:
+    if not cand:
+        return None
+    path = cand
+    if is_windows_store_python(path):
+        try:
+            path = os.path.realpath(path)
+        except OSError:
+            return None
+    try:
+        if path and os.path.isfile(path) and not is_windows_store_python(path):
+            return path
+    except OSError:
+        return None
+    return None
 
 
 def format_hook_command(exe: str, script: str, args: str) -> str:

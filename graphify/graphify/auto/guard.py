@@ -210,10 +210,19 @@ def _extract_read_path(args: dict[str, Any], base_dir: str) -> str | None:
     return None
 
 
+def _as_int(value: Any) -> int:
+    if isinstance(value, bool) or value in (None, ""):
+        return 0
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
 def _is_narrow_read(args: dict[str, Any]) -> bool:
-    start = int(args.get("StartLine") or args.get("offset") or args.get("start_line_one_indexed") or 0)
-    end = int(args.get("EndLine") or args.get("end_line_one_indexed") or 0)
-    limit = int(args.get("limit") or 0)
+    start = _as_int(args.get("StartLine") or args.get("offset") or args.get("start_line_one_indexed") or 0)
+    end = _as_int(args.get("EndLine") or args.get("end_line_one_indexed") or 0)
+    limit = _as_int(args.get("limit") or 0)
     if start > 0 and end >= start and (end - start + 1) <= _MAX_NARROW_RANGE:
         return True
     if limit > 0 and limit <= _MAX_NARROW_RANGE:

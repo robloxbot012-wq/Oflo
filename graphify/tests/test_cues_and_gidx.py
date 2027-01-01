@@ -36,12 +36,22 @@ from graphify.cues import (
     build_cue_records,
     extract_file_summary,
     fnv1a_64,
+    _canonical_stem,
     lookup_file_gidx,
     read_gidx,
     search_token_gidx,
 )
 from graphify.cues_enrich import enrich_cues_sidecar
 from graphify import terse
+
+
+def test_canonical_stem_keeps_ordinary_test_suffix_words():
+    assert _canonical_stem("src/contest.py") == "contest"
+    assert _canonical_stem("src/latest.py") == "latest"
+    assert _canonical_stem("src/greatest.py") == "greatest"
+    assert _canonical_stem("tests/test_foo.py") == "foo"
+    assert _canonical_stem("src/foo_test.py") == "foo"
+    assert _canonical_stem("src/foo.test.ts") == "foo"
 
 
 def test_deterministic_summaries_all_sources_and_length_cap(tmp_path: Path):

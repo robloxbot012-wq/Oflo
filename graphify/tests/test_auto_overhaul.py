@@ -19,6 +19,7 @@ from graphify.auto.delta import (
     render_file_outline,
 )
 from graphify.auto.guard import (
+    _is_narrow_read,
     evaluate_tool_guard,
     is_allowed_path,
     observe_tool_usage,
@@ -277,6 +278,13 @@ def test_render_seed_dynamic_budget_scales_by_prod_files():
 )
 def test_guard_force_guard_rx_precedes_allow_path_rx(path: str, expected_exempt: bool):
     assert is_allowed_path(path) is expected_exempt
+
+
+def test_narrow_read_tolerates_non_numeric_ranges():
+    assert _is_narrow_read({"StartLine": "10", "EndLine": "20"}) is True
+    assert _is_narrow_read({"limit": "80"}) is True
+    assert _is_narrow_read({"limit": "nope"}) is False
+    assert _is_narrow_read({"StartLine": "x", "EndLine": "y"}) is False
 
 
 def test_guard_enforces_on_scratch_repo_path_and_fixes_cold_gate_command(monkeypatch, tmp_path):

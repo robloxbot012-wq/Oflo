@@ -490,10 +490,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args(argv)
     try:
-        run_worker(args.root, reason=args.reason, blocking=args.blocking, force=args.force)
+        ok = run_worker(args.root, reason=args.reason, blocking=args.blocking, force=args.force)
     except Exception as exc:
         log_auto_error(f"worker:{args.reason}", exc)
-    return 0
+        return 1
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

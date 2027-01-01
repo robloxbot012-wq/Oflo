@@ -2751,6 +2751,42 @@ def _json_text(data: dict) -> str:
     return json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n"
 
 
+def _candidate_matches_existing_graph(
+    existing_graph: Path,
+    existing_graph_data: dict | None,
+    candidate_graph_data: dict,
+    *,
+    mutated_existing: bool,
+    candidate_text: str | None = None,
+) -> bool:
+    """True when rewriting graph.json would not change the persisted graph.
+
+    Reconcile may backfill `_origin` or rebase source paths in the in-memory
+    copy. That used to force a rewrite even when the candidate serialized to
+    the bytes already on disk, which changed graph.json mtime on a no-op
+    incremental update that only needed to restore GRAPH_REPORT.md.
+    """
+    if not existing_graph_data:
+        return False
+    try:
+        if mutated_existing:
+            disk_text = existing_graph.read_text(encoding="utf-8")
+            if candidate_text is None:
+                candidate_text = _json_text(candidate_graph_data)
+            return disk_text == candidate_text
+        return json.dumps(
+            _canonical_graph_for_compare(existing_graph_data),
+            sort_keys=True,
+            ensure_ascii=False,
+        ) == json.dumps(
+            _canonical_graph_for_compare(candidate_graph_data),
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+    except Exception:
+        return False
+
+
 def _stabilize_rebuild_cwd(watch_path: Path) -> bool:
     """Ensure relative rebuild paths have a usable CWD before queue/lock setup.
 
@@ -4144,15 +4180,13 @@ def _rebuild_code_inner(
             # endpoints is dropped, as build_from_json drops it.
             _finalize_raw_graph_endpoints(candidate_graph_data)
             candidate_graph_text = _json_text(candidate_graph_data)
-            same_graph = False
-            if existing_graph_data and not _reconcile_meta.get("mutated_existing"):
-                try:
-                    same_graph = (
-                        json.dumps(_canonical_graph_for_compare(existing_graph_data), sort_keys=True, ensure_ascii=False)
-                        == json.dumps(_canonical_graph_for_compare(candidate_graph_data), sort_keys=True, ensure_ascii=False)
-                    )
-                except Exception:
-                    same_graph = False
+            same_graph = _candidate_matches_existing_graph(
+                existing_graph,
+                existing_graph_data,
+                candidate_graph_data,
+                mutated_existing=bool(_reconcile_meta.get("mutated_existing")),
+                candidate_text=candidate_graph_text,
+            )
             same_graph = same_graph and not legacy_layout
             if not same_graph:
                 if not _check_shrink(
@@ -4415,15 +4449,13 @@ def _rebuild_code_inner(
         if not json_written:
             return False
         candidate_graph_data = json.loads(graph_tmp.read_text(encoding="utf-8"))
-        same_graph = False
-        if existing_graph_data and not _reconcile_meta.get("mutated_existing"):
-            try:
-                same_graph = (
-                    json.dumps(_canonical_graph_for_compare(existing_graph_data), sort_keys=True, ensure_ascii=False)
-                    == json.dumps(_canonical_graph_for_compare(candidate_graph_data), sort_keys=True, ensure_ascii=False)
-                )
-            except Exception:
-                same_graph = False
+        same_graph = _candidate_matches_existing_graph(
+            existing_graph,
+            existing_graph_data,
+            candidate_graph_data,
+            mutated_existing=bool(_reconcile_meta.get("mutated_existing")),
+            candidate_text=graph_tmp.read_text(encoding="utf-8"),
+        )
         same_graph = same_graph and not legacy_layout
         keep_graph = _keep_unchanged_clustered_graph(
             graph_tmp, existing_graph_data, report_path, report, same_graph=same_graph,

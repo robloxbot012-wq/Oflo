@@ -105,7 +105,10 @@ def parse_antigravity_input(raw_stdin: str, raw_event: str) -> NormalizedHookEve
     first_ws = _first_nonempty(ws_list) if isinstance(ws_list, list) else None
     cwd = _first_nonempty([payload.get("cwd")])
     conv_id = _first_nonempty([payload.get("conversationId")]) or "default"
-    inv_num = int(payload.get("invocationNum") or 0)
+    try:
+        inv_num = int(payload.get("invocationNum") or 0)
+    except (TypeError, ValueError):
+        inv_num = 0
     tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
     tool_name = str(tool_call.get("name") or "")
     tool_args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}

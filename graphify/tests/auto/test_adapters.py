@@ -24,6 +24,12 @@ def test_antigravity_strict_protojson_contracts():
         "PreInvocation",
     )
     assert ev_pi.invocation_num == 3
+    ev_pi_bad = parse_input(
+        "antigravity",
+        json.dumps({"conversationId": "c1", "invocationNum": "nope", "cwd": "C:/repo"}),
+        "PreInvocation",
+    )
+    assert ev_pi_bad.invocation_num == 0
     assert encode_output("antigravity", ev_pi, HookDecision(kind="noop"), cfg) == {}
 
     ev_post = parse_input(

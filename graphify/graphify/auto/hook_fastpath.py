@@ -31,9 +31,14 @@ def _ultra_fast_mid_turn_exit(argv: list[str]) -> bool:
     except ValueError:
         sys.stdout.write("{}\n")
         return True
-    if isinstance(data, dict) and int(data.get("invocationNum") or 0) > 0:
-        sys.stdout.write("{}\n")
-        return True
+    if isinstance(data, dict):
+        try:
+            inv_num = int(data.get("invocationNum") or 0)
+        except (TypeError, ValueError):
+            inv_num = 0
+        if inv_num > 0:
+            sys.stdout.write("{}\n")
+            return True
     # Stash stdin so full main() does not re-read exhausted stdin
     global _PREREAD_STDIN
     _PREREAD_STDIN = raw

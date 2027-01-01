@@ -295,3 +295,15 @@ def test_e2e_multiconversation_and_existing_chat_and_enforcement_guard(tmp_path)
         check=True,
     )
     assert json.loads(bad.stdout.strip()) == {}
+
+    bad_inv = subprocess.run(
+        [sys.executable, "-S", str(FASTPATH), "--host", "antigravity", "--event", "PreInvocation"],
+        input=json.dumps({"conversationId": "bad-inv", "invocationNum": "nope", "cwd": str(repo)}),
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=10,
+        check=True,
+    )
+    assert bad_inv.returncode == 0
+    json.loads(bad_inv.stdout.strip() or "{}")

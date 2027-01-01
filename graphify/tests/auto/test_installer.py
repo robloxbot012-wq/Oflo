@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import json
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
-from graphify.auto.config import is_windows_store_python
+from graphify.auto.config import is_windows_store_python, resolve_real_python
 from graphify.auto.installer import HOOK_MARKER, auto_status, install_auto, uninstall_auto
+from graphify.auto.worker import main as worker_main
 
 
 def test_installer_idempotent_non_destructive_and_reversible(tmp_path):
@@ -103,3 +105,22 @@ def test_installer_idempotent_non_destructive_and_reversible(tmp_path):
     assert not (cursor_dir / "rules" / "auto-graphify.mdc").exists()
     cur_after_un = json.loads((cursor_dir / "hooks.json").read_text(encoding="utf-8"))
     assert cur_after_un == original_cursor_obj
+
+
+def test_resolve_real_python_keeps_venv_interpreter():
+    resolved = resolve_real_python()
+    assert resolved == sys.executable or Path(resolved).resolve() == Path(sys.executable).resolve()
+    # Following a POSIX venv symlink would drop site-packages and break worker imports.
+    probe = subprocess.run(
+        [resolved, "-c", "import graphify, networkx, sys; print(sys.prefix)"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert probe.returncode == 0, probe.stderr
+    assert Path(probe.stdout.strip()).resolve() == Path(sys.prefix).resolve()
+
+
+def test_worker_main_returns_nonzero_when_rebuild_fails(monkeypatch):
+    monkeypatch.setattr("graphify.auto.worker.run_worker", lambda *args, **kwargs: False)
+    assert worker_main(["--root", ".", "--blocking"]) == 1
