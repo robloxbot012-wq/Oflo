@@ -655,4 +655,41 @@ public sealed class AutoUpdateOverhaulTests
             try { Directory.Delete(dir, true); } catch { }
         }
     }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr GetStdHandle(int nStdHandle);
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    private static extern bool SetStdHandle(int nStdHandle, IntPtr hHandle);
+
+    [Fact]
+    public async Task RunStagedVerification_Succeeds_EvenWithInvalidInheritedStdInputHandle()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        const int StdInputHandle = -10;
+        IntPtr originalStdin = GetStdHandle(StdInputHandle);
+        try
+        {
+            // Simulate a WinExe launched by a closed background PowerShell / WMI Win32_Process.Create
+            // whose inherited STD_INPUT_HANDLE is a dangling invalid handle (Win32 error 6).
+            SetStdHandle(StdInputHandle, new IntPtr(0x00123454));
+
+            string cmdExe = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+            var (ok, exitCode, detail) = await AutoUpdateService.RunStagedVerificationAsync(
+                cmdExe,
+                "/c exit 0",
+                Environment.SystemDirectory,
+                timeoutMs: 10_000,
+                CancellationToken.None);
+
+            Assert.True(ok, $"Expected verification to succeed despite invalid stdin handle, got exit={exitCode} detail={detail}");
+            Assert.Equal(0, exitCode);
+            Assert.Equal(IntPtr.Zero, GetStdHandle(StdInputHandle));
+        }
+        finally
+        {
+            SetStdHandle(StdInputHandle, originalStdin);
+        }
+    }
 }

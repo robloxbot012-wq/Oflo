@@ -1,11 +1,13 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Net.Http;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -262,7 +264,7 @@ public sealed class AutoUpdateService : IDisposable
                 return $"{ver.Major}.{ver.Minor}.{Math.Max(0, ver.Build)}";
         }
         catch { }
-        return "8.9.7";
+        return "8.9.8";
     }
 
     public static string ComputeFileSha256Safe(string? path)
@@ -497,11 +499,13 @@ public sealed class AutoUpdateService : IDisposable
                 "}; " +
                 "$out | Select-Object -Unique";
 
+            SanitizeInheritedStandardHandles();
             var psi = new ProcessStartInfo
             {
                 FileName = "powershell",
                 UseShellExecute = false,
                 CreateNoWindow = true,
+                RedirectStandardInput = true,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true
             };
@@ -513,6 +517,7 @@ public sealed class AutoUpdateService : IDisposable
 
             using var proc = Process.Start(psi);
             if (proc == null) return targets;
+            try { proc.StandardInput.Close(); } catch { }
             string stdout = proc.StandardOutput.ReadToEnd();
             proc.WaitForExit(4000);
             foreach (var line in stdout.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
@@ -2231,19 +2236,7 @@ public sealed class AutoUpdateService : IDisposable
             }
             else
             {
-                var applyPsi = new ProcessStartInfo
-                {
-                    FileName = "powershell",
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    WindowStyle = ProcessWindowStyle.Hidden
-                };
-                applyPsi.ArgumentList.Add("-NoProfile");
-                applyPsi.ArgumentList.Add("-ExecutionPolicy");
-                applyPsi.ArgumentList.Add("Bypass");
-                applyPsi.ArgumentList.Add("-File");
-                applyPsi.ArgumentList.Add(scriptPath);
-                Process.Start(applyPsi);
+                LaunchUpdateApplierProcess(scriptPath);
             }
 
             if (delayShutdownForHttpReply)
@@ -2283,48 +2276,160 @@ public sealed class AutoUpdateService : IDisposable
         }
     }
 
-    private static async Task<(bool Ok, int ExitCode, string Detail)> RunStagedVerificationAsync(
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr GetStdHandle(int nStdHandle);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetStdHandle(int nStdHandle, IntPtr hHandle);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetHandleInformation(IntPtr hObject, out uint lpdwFlags);
+
+    private const int StdInputHandle = -10;
+    private const int StdOutputHandle = -11;
+    private const int StdErrorHandle = -12;
+    private static readonly IntPtr InvalidHandleValue = new(-1);
+
+    /// <summary>
+    /// Clears closed or dangling inherited standard handles (common when a WPF WinExe is launched
+    /// by a background PowerShell script, Task Scheduler, or WMI Win32_Process.Create) so .NET's
+    /// Process.StartWithCreateProcess never fails with Win32 error 6 ("The handle is invalid").
+    /// </summary>
+    internal static void SanitizeInheritedStandardHandles()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        foreach (int stdId in new[] { StdInputHandle, StdOutputHandle, StdErrorHandle })
+        {
+            try
+            {
+                IntPtr h = GetStdHandle(stdId);
+                if (h == IntPtr.Zero) continue;
+                if (h == InvalidHandleValue || !GetHandleInformation(h, out _))
+                {
+                    SetStdHandle(stdId, IntPtr.Zero);
+                }
+            }
+            catch { }
+        }
+    }
+
+    private static void LaunchUpdateApplierProcess(string scriptPath)
+    {
+        SanitizeInheritedStandardHandles();
+        try
+        {
+            var applyPsi = new ProcessStartInfo
+            {
+                FileName = "powershell",
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            applyPsi.ArgumentList.Add("-NoProfile");
+            applyPsi.ArgumentList.Add("-ExecutionPolicy");
+            applyPsi.ArgumentList.Add("Bypass");
+            applyPsi.ArgumentList.Add("-File");
+            applyPsi.ArgumentList.Add(scriptPath);
+            Process.Start(applyPsi);
+        }
+        catch (Exception ex) when (ex is Win32Exception or IOException)
+        {
+            // Fallback to shell-executed detached PowerShell if the parent process handle table
+            // is in an unusable state (avoids DuplicateHandle / STARTF_USESTDHANDLES entirely).
+            string quotedScript = "\"" + scriptPath.Replace("\"", "\\\"") + "\"";
+            var shellPsi = new ProcessStartInfo
+            {
+                FileName = "powershell.exe",
+                Arguments = $"-NoProfile -ExecutionPolicy Bypass -File {quotedScript}",
+                UseShellExecute = true,
+                WindowStyle = ProcessWindowStyle.Hidden
+            };
+            Process.Start(shellPsi);
+        }
+    }
+
+    internal static async Task<(bool Ok, int ExitCode, string Detail)> RunStagedVerificationAsync(
         string stagedExe,
         string flag,
         string extractDir,
         int timeoutMs,
         CancellationToken ct)
     {
+        SanitizeInheritedStandardHandles();
+        string workDir = Path.GetDirectoryName(stagedExe) ?? extractDir;
         var psi = new ProcessStartInfo
         {
             FileName = stagedExe,
             UseShellExecute = false,
             CreateNoWindow = true,
+            RedirectStandardInput = true,
             RedirectStandardError = true,
             RedirectStandardOutput = true,
-            WorkingDirectory = Path.GetDirectoryName(stagedExe) ?? extractDir
+            WorkingDirectory = workDir
         };
         psi.ArgumentList.Add(flag);
 
-        using var proc = Process.Start(psi);
-        if (proc == null)
-            return (false, -1, $"Could not launch staged Oflo.exe {flag}.");
-
-        var stderrTask = proc.StandardError.ReadToEndAsync();
-        var stdoutTask = proc.StandardOutput.ReadToEndAsync();
-
-        bool exited = await Task.Run(() => proc.WaitForExit(timeoutMs), ct).ConfigureAwait(false);
-        if (!exited)
+        Process? proc = null;
+        bool redirected = true;
+        try
         {
-            try { proc.Kill(entireProcessTree: true); } catch { }
-            return (false, -2, $"timed out after {timeoutMs / 1000}s (antivirus scan or busy disk)");
+            proc = Process.Start(psi);
+        }
+        catch (Exception ex) when (ex is Win32Exception or IOException)
+        {
+            // Defense-in-depth: retry without std-handle redirection so Windows never calls
+            // DuplicateHandle on any inherited handle from the parent GUI process.
+            redirected = false;
+            var fallbackPsi = new ProcessStartInfo
+            {
+                FileName = stagedExe,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                WorkingDirectory = workDir
+            };
+            fallbackPsi.ArgumentList.Add(flag);
+            proc = Process.Start(fallbackPsi);
         }
 
-        string stderr = "";
-        try { stderr = (await stderrTask.ConfigureAwait(false)).Trim(); } catch { }
-        try { _ = await stdoutTask.ConfigureAwait(false); } catch { }
+        using (proc)
+        {
+            if (proc == null)
+                return (false, -1, $"Could not launch staged Oflo.exe {flag}.");
 
-        if (proc.ExitCode == 0)
-            return (true, 0, "");
+            Task<string>? stderrTask = null;
+            Task<string>? stdoutTask = null;
+            if (redirected)
+            {
+                try { proc.StandardInput.Close(); } catch { }
+                stderrTask = proc.StandardError.ReadToEndAsync();
+                stdoutTask = proc.StandardOutput.ReadToEndAsync();
+            }
 
-        string firstLine = stderr.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
-        if (firstLine.Length > 240) firstLine = firstLine[..240];
-        return (false, proc.ExitCode, firstLine);
+            bool exited = await Task.Run(() => proc.WaitForExit(timeoutMs), ct).ConfigureAwait(false);
+            if (!exited)
+            {
+                try { proc.Kill(entireProcessTree: true); } catch { }
+                return (false, -2, $"timed out after {timeoutMs / 1000}s (antivirus scan or busy disk)");
+            }
+
+            string stderr = "";
+            if (stderrTask != null)
+            {
+                try { stderr = (await stderrTask.ConfigureAwait(false)).Trim(); } catch { }
+            }
+            if (stdoutTask != null)
+            {
+                try { _ = await stdoutTask.ConfigureAwait(false); } catch { }
+            }
+
+            if (proc.ExitCode == 0)
+                return (true, 0, "");
+
+            string firstLine = stderr.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
+            if (firstLine.Length > 240) firstLine = firstLine[..240];
+            return (false, proc.ExitCode, firstLine);
+        }
     }
 
     internal static string BuildApplyUpdatePowerShellScript(
@@ -2803,18 +2908,18 @@ try {{
 function Launch-OfloExe([string]$exePath, [string]$workDir, [string]$argText) {{
     $cmdLine = if ($argText) {{ '""' + $exePath + '"" ' + $argText }} else {{ '""' + $exePath + '""' }}
     try {{
-        $cim = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{ CommandLine = $cmdLine; CurrentDirectory = $workDir }}
-        if ($null -eq $cim -or $cim.ReturnValue -ne 0) {{ throw ""Win32_Process Create returned $($cim.ReturnValue)"" }}
-        Write-ApplyLog ""Relaunched via Win32_Process: $cmdLine (pid=$($cim.ProcessId))""
+        if ($argText) {{
+            Start-Process -FilePath $exePath -ArgumentList $argText -WorkingDirectory $workDir
+        }} else {{
+            Start-Process -FilePath $exePath -WorkingDirectory $workDir
+        }}
+        Write-ApplyLog ""Relaunched via Start-Process: $cmdLine""
         return $true
     }} catch {{
         try {{
-            if ($argText) {{
-                Start-Process -FilePath $exePath -ArgumentList $argText -WorkingDirectory $workDir
-            }} else {{
-                Start-Process -FilePath $exePath -WorkingDirectory $workDir
-            }}
-            Write-ApplyLog ""Relaunched via Start-Process: $cmdLine""
+            $cim = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{ CommandLine = $cmdLine; CurrentDirectory = $workDir }}
+            if ($null -eq $cim -or $cim.ReturnValue -ne 0) {{ throw ""Win32_Process Create returned $($cim.ReturnValue)"" }}
+            Write-ApplyLog ""Relaunched via Win32_Process fallback: $cmdLine (pid=$($cim.ProcessId))""
             return $true
         }} catch {{
             Write-ApplyLog ""ERROR: Relaunch failed for $exePath : $($_.Exception.Message)""

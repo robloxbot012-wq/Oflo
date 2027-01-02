@@ -98,6 +98,7 @@ public partial class App : System.Windows.Application
 
     protected override async void OnStartup(StartupEventArgs e)
     {
+        AutoUpdateService.SanitizeInheritedStandardHandles();
         var bootStateDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
             "local-aide", "state");
