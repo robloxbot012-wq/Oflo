@@ -3027,8 +3027,54 @@ async fn multi_nic_bound_listener_meta_routes_per_peer_url_and_conservatively_do
     assert_eq!(dir_mixed.effective_link_class, Some(WireLinkClass::LanWifi));
     assert_eq!(dir_mixed.lease_ttl_sec, 35);
 
+    // Case 4: Wildcard 0.0.0.0 listener must NEVER emit http://0.0.0.0:... or downgrade wired peer to LanWifi!
+    let wildcard_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let wildcard_port = wildcard_listener.local_addr().unwrap().port();
+    let wildcard_meta = BoundListenerMeta {
+        local_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        port: wildcard_port,
+        adapter_name: "any".into(),
+        link_class: LinkClass::Unknown,
+        wire_link_class: WireLinkClass::LanWifi,
+        is_link_local: false,
+    };
+    let wildcard_app = build_cluster_router(Arc::clone(&sup)).layer(axum::Extension(wildcard_meta));
+    let wildcard_srv = tokio::spawn(async move {
+        let _ = axum::serve(
+            wildcard_listener,
+            wildcard_app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    let wired_on_wildcard = ClusterNodeCapability {
+        node_id: "peer-eth-wildcard".into(),
+        host_name: "RIG-ETH-WILDCARD".into(),
+        role: "host".into(),
+        contribute_hardware: true,
+        online: true,
+        link_class: WireLinkClass::EthernetSwitch,
+        preferred_ip: "192.168.0.49".into(),
+        ..ClusterNodeCapability::default()
+    };
+    let dir_wc: crate::cluster::HeartbeatDirective = client
+        .post(format!("http://127.0.0.1:{wildcard_port}/oflo/cluster/heartbeat"))
+        .json(&json!({ "capability": wired_on_wildcard, "leaseTtlSec": 12 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dir_wc.effective_link_class, Some(WireLinkClass::EthernetSwitch));
+    assert_ne!(
+        dir_wc.coordinator_base_url.as_deref(),
+        Some(format!("http://0.0.0.0:{wildcard_port}").as_str()),
+        "wildcard 0.0.0.0 listener must never advertise unroutable 0.0.0.0 coordinator_base_url"
+    );
+
     wired_srv.abort();
     wifi_srv.abort();
+    wildcard_srv.abort();
 }
 
 #[tokio::test]

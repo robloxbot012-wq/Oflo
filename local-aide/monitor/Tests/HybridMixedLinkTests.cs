@@ -640,17 +640,17 @@ public sealed class HybridMixedLinkTests
         string repoRoot = FindRepoRoot();
 
         string pkgJson = File.ReadAllText(IOPath.Combine(repoRoot, "package.json"));
-        Assert.Contains("\"version\": \"8.9.4\"", pkgJson);
+        Assert.Contains("\"version\": \"8.9.5\"", pkgJson);
 
         string ofloCsproj = File.ReadAllText(IOPath.Combine(repoRoot, "local-aide", "monitor", "Oflo.csproj"));
-        Assert.Contains("<Version>8.9.4</Version>", ofloCsproj);
-        Assert.Contains("<InformationalVersion>8.9.4</InformationalVersion>", ofloCsproj);
+        Assert.Contains("<Version>8.9.5</Version>", ofloCsproj);
+        Assert.Contains("<InformationalVersion>8.9.5</InformationalVersion>", ofloCsproj);
 
         string mainXaml = File.ReadAllText(IOPath.Combine(repoRoot, "local-aide", "monitor", "MainWindow.xaml"));
-        Assert.Contains("v8.9.4", mainXaml);
+        Assert.Contains("v8.9.5", mainXaml);
 
         string settingsXaml = File.ReadAllText(IOPath.Combine(repoRoot, "local-aide", "monitor", "Views", "SettingsSheet.xaml"));
-        Assert.Contains("v8.9.4", settingsXaml);
+        Assert.Contains("v8.9.5", settingsXaml);
 
         // Rust lease.rs parity: legacy <= 12s Wi-Fi TTL requests auto-upgrade to 25s
         Assert.Equal(25, ClusterConfigDto.ResolveLeaseTtlForLink("lanWifi", 12));

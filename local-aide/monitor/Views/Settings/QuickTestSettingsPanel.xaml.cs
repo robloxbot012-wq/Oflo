@@ -663,13 +663,13 @@ public static class ClusterPromptDiagnostics
         "OFLO_ERR_AUTH_INVALID" => "Bearer token was rejected by the server; re-pair in Settings → Network & Cluster with a fresh 6-digit PIN.",
         "OFLO_ERR_FORBIDDEN_PEER" => "Connect over a private RFC1918 LAN or wired Ethernet Direct (169.254.0.0/16) link; Tailscale and public IPs are blocked.",
         "OFLO_ERR_CLUSTER_CONFLICT" => "Wait for active training or RPC pool reconfigure to finish, then retry.",
-        "OFLO_ERR_RPC_DISCONNECTED" => $"Verify the paired server is online at {endpointUrl}, firewall allows TCP 11434/11435, Ethernet/LAN cable is connected, or click Self-Heal.",
-        "OFLO_ERR_RPC_TIMEOUT" => $"Paired server {endpointUrl} did not answer within 3s; check firewall/router port 11434, LAN link congestion, or click Self-Heal.",
+        "OFLO_ERR_RPC_DISCONNECTED" => $"Paired server {endpointUrl} is reconnecting automatically; if this persists, verify the server is online and Ethernet/LAN cable is connected.",
+        "OFLO_ERR_RPC_TIMEOUT" => $"Paired server {endpointUrl} did not answer within {ClusterPromptRouter.DefaultConnectTimeout.TotalSeconds:0}s; recovering automatically — check LAN/Wi-Fi link congestion if this persists.",
         "OFLO_ERR_ENGINE_UNAVAILABLE" => isRemote
-            ? $"Remote inference router {endpointUrl} is starting or offline; click Self-Heal to trigger /oflo/engine/ensure on the paired server."
-            : $"Local router (:11434) and direct oflo-engine (:11436) are offline; click Self-Heal or apply a model in Settings → Models.",
+            ? $"Remote inference router {endpointUrl} is starting or recovering automatically on the paired server."
+            : $"Local inference engine is starting or recovering automatically; apply a model in Settings → Models if none is selected.",
         "OFLO_ERR_PAIRING_FAILED" => "Pair this PC with your Main Server in Settings → Network & Cluster.",
-        _ => "Inspect Oflo logs and click Self-Heal or Refresh to verify engine health."
+        _ => "Engine is recovering automatically; inspect Oflo logs if this persists."
     };
 }
 

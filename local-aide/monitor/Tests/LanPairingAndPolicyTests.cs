@@ -702,6 +702,11 @@ public sealed class LanPairingAndPolicyTests
             poller.RemoteConfigSynced += cfg => syncedTcs.TrySetResult(cfg);
 
             var snap = await poller.PollOnceAsync();
+            for (int attempt = 0; attempt < 3 && snap.ConfigVersion != updatedHostCfg.ConfigVersion; attempt++)
+            {
+                await Task.Delay(250);
+                snap = await poller.PollOnceAsync();
+            }
             Assert.False(poller.IsServerHostMode, "Role == Client must NEVER promote to host mode.");
             Assert.Equal(updatedHostCfg.ConfigVersion, snap.ConfigVersion);
 

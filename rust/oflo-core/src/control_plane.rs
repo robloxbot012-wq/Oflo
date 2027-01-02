@@ -962,20 +962,55 @@ pub async fn ensure_engine_with_self_heal(
         }
 
         let (effective_engine_port, _) = resolve_effective_engine_and_router_ports(&engine_dir);
-        if initial_failure.as_ref().is_some_and(|(code, _)| *code == 503) {
+        let has_probe_override = st
+            .process_supervisor
+            .micro_probe_url_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        // Guard against killing a live engine that is either loading weights (503) or
+        // busy serving an active user prompt on its slot(s) (micro-probe timeout: 0/408/504).
+        if !has_probe_override
+            && initial_failure
+                .as_ref()
+                .is_some_and(|(code, _)| matches!(*code, 0 | 408 | 502 | 503 | 504))
+        {
             let eng_health_url = format!("http://127.0.0.1:{effective_engine_port}/health");
-            let engine_still_loading = reqwest::Client::builder()
+            let eng_health_status = match reqwest::Client::builder()
                 .timeout(Duration::from_secs(2))
                 .build()
-                .ok()
-                .map(|c| async move {
-                    match c.get(&eng_health_url).send().await {
-                        Ok(r) => r.status() == StatusCode::SERVICE_UNAVAILABLE || r.status().is_success(),
-                        Err(_) => false,
-                    }
-                });
-            if let Some(fut) = engine_still_loading {
-                if fut.await {
+            {
+                Ok(c) => match c.get(&eng_health_url).send().await {
+                    Ok(r) => Some(r.status()),
+                    Err(_) => None,
+                },
+                Err(_) => None,
+            };
+            if let Some(status) = eng_health_status {
+                if status.is_success() {
+                    let msg = "Inference engine /health is HTTP 200 (busy serving an active request); avoiding disruptive restart.";
+                    st.process_supervisor
+                        .set_readiness(InferenceReadiness::Ready, msg);
+                    emit_readiness_event(st, InferenceReadiness::Ready, msg);
+                    return (
+                        StatusCode::OK,
+                        EngineEnsureResponse {
+                            ok: true,
+                            recovered: false,
+                            micro_probe_ok: true,
+                            micro_probe_status: 200,
+                            daemon_epoch: cur_epoch,
+                            readiness: InferenceReadiness::Ready,
+                            forced_cpu_track: st.process_supervisor.forced_cpu_track(),
+                            consecutive_gpu_faults: st.process_supervisor.consecutive_gpu_faults(),
+                            code: Some("ENGINE_BUSY_HEALTHY".into()),
+                            message: msg.into(),
+                            shard_state: shard_state_opt,
+                            fenced_peers: Vec::new(),
+                        },
+                    );
+                }
+                if status == StatusCode::SERVICE_UNAVAILABLE {
                     let msg = "Inference engine is alive and still loading model weights; avoiding redundant restart.";
                     st.process_supervisor
                         .set_readiness(InferenceReadiness::Loading, msg);

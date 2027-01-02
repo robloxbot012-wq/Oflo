@@ -3117,7 +3117,9 @@ pub fn rpc_worker_beats_local_latency(
         WireLinkClass::EthernetDirect => 0.35,
         WireLinkClass::EthernetSwitch => 0.75,
         WireLinkClass::LanWifi => {
-            if worker.estimated_bandwidth_mbps >= 600.0 {
+            if worker.estimated_bandwidth_mbps >= 1000.0 {
+                3.0
+            } else if worker.estimated_bandwidth_mbps >= 600.0 {
                 8.0
             } else {
                 14.0
@@ -3136,8 +3138,11 @@ pub fn rpc_worker_beats_local_latency(
     let local_spill_bw_mb_per_ms = if spills_to_nvme { 5.0 } else { 50.0 };
     let spill_saved_ms = (offloaded_mb * active_spill_fraction) / local_spill_bw_mb_per_ms;
 
-    if worker.link_class.is_wired() && est_rtt_ms <= 4.0 {
-        // Low-RTT wired Ethernet: allow whenever saved spill exceeds the sub-millisecond hop cost.
+    if (worker.link_class.is_wired() && est_rtt_ms <= 4.0)
+        || (spills_to_nvme && est_rtt_ms <= 4.0 && w_usable_mb >= 4096)
+    {
+        // Low-RTT wired Ethernet (or sub-4ms link relieving severe NVMe spill): allow whenever
+        // saved spill exceeds the hop cost.
         spill_saved_ms > hop_latency_ms
     } else {
         // High-RTT Wi-Fi / Unknown link: only allow on serial RpcBackbone when primary would suffer

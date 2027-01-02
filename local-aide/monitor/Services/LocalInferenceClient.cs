@@ -50,6 +50,7 @@ public static class LocalInferenceClient
             UseProxy = false,
             Proxy = null,
             PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+            PooledConnectionIdleTimeout = TimeSpan.FromSeconds(15),
             AutomaticDecompression = DecompressionMethods.None
         };
         return new HttpClient(handler, disposeHandler: true)
@@ -94,6 +95,15 @@ public static class LocalInferenceClient
         if (preferMonitorBaseUrlFirst || endpoint.IsRemote || monitorUsesCustomPort)
         {
             if (!string.IsNullOrWhiteSpace(monitorBase)) targets.Add(monitorBase);
+            if (endpoint.IsRemote && Uri.TryCreate(monitorBase, UriKind.Absolute, out var remoteMonUri))
+            {
+                int daemonPort = cfg?.Cluster?.CoordinatorPort is >= 1024 and <= 65535
+                    ? cfg.Cluster.CoordinatorPort
+                    : ClusterConfigDto.DefaultCoordinatorPort;
+                string remoteCtrl = $"http://{remoteMonUri.Host}:{daemonPort}";
+                if (!targets.Contains(remoteCtrl, StringComparer.OrdinalIgnoreCase))
+                    targets.Add(remoteCtrl);
+            }
             if (!endpoint.IsRemote && !monitorUsesCustomPort && !string.IsNullOrWhiteSpace(controlBase)
                 && !targets.Contains(controlBase, StringComparer.OrdinalIgnoreCase))
             {
@@ -409,8 +419,10 @@ public static class LocalInferenceClient
                 };
             }
 
-            // Brief bounded retry window if engine was mid-startup (502/503)
-            if (retryWindowSeconds > 0 && lastDiag?.HttpStatus is 502 or 503)
+            // Brief bounded retry window if engine or remote router was mid-startup / reconnecting
+            bool retryableStartupOrLink = lastDiag?.HttpStatus is 502 or 503
+                || lastDiag?.ErrorCode is "OFLO_ERR_RPC_DISCONNECTED" or "OFLO_ERR_RPC_TIMEOUT" or "OFLO_ERR_ENGINE_UNAVAILABLE";
+            if (retryWindowSeconds > 0 && retryableStartupOrLink)
             {
                 var deadline = DateTime.UtcNow.AddSeconds(Math.Clamp(retryWindowSeconds, 1, 35));
                 while (DateTime.UtcNow < deadline && !ct.IsCancellationRequested)
@@ -674,6 +686,10 @@ public static class LocalInferenceClient
                     }
                 }
 
+                if (sawThinking && answerBuf.Length == 0 && ansPiece.StartsWith("</think>", StringComparison.OrdinalIgnoreCase))
+                {
+                    ansPiece = ansPiece[8..].TrimStart('\r', '\n');
+                }
                 if (!string.IsNullOrEmpty(thinkPiece)) thinkingBuf.Append(thinkPiece);
                 if (!string.IsNullOrEmpty(ansPiece)) answerBuf.Append(ansPiece);
 

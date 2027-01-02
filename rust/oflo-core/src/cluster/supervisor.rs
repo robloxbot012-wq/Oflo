@@ -7244,11 +7244,13 @@ async fn handle_cluster_heartbeat(
     };
 
     // Socket-ground-truth per-peer routing + conservative end-to-end link classification:
-    // If a non-loopback per-NIC `BoundListenerMeta` accepted this TCP connection, use its exact
-    // local IP/port and conservatively downgrade `cap.link_class` via `min_wire_link_class`.
+    // If a specific non-loopback, non-wildcard per-NIC `BoundListenerMeta` accepted this TCP
+    // connection, use its exact local IP/port and conservatively downgrade `cap.link_class` via
+    // `min_wire_link_class`. Never treat a wildcard `0.0.0.0` / `::` listener as a routable IP
+    // or downgrade wired Ethernet peers to `LanWifi` because of it.
     let (coord_route_opt, coord_port, listener_wlc): (Option<String>, u16, Option<WireLinkClass>) =
         if let Some(Extension(ref meta)) = bound_meta {
-            if !lan_policy::is_loopback(meta.local_ip) {
+            if !lan_policy::is_loopback(meta.local_ip) && !meta.local_ip.is_unspecified() {
                 (
                     Some(meta.local_ip.to_string()),
                     meta.port,
@@ -7259,15 +7261,26 @@ async fn handle_cluster_heartbeat(
                     Some(observed_peer_ip),
                     cfg_now.cluster.transport_mode,
                     cfg_now.cluster.preferred_nic_name.as_deref(),
-                ) {
+                )
+                .or_else(|| {
+                    lan_policy::select_matching_local_cluster_iface(
+                        Some(observed_peer_ip),
+                        ClusterTransportMode::Auto,
+                        cfg_now.cluster.preferred_nic_name.as_deref(),
+                    )
+                }) {
                     let wlc = lan_policy::classify_wire_link_class(
                         IpAddr::V4(matched.iface.address),
                         matched.iface.link_class,
                     );
                     (Some(matched.iface.address.to_string()), meta.port, Some(wlc))
+                } else if meta.local_ip.is_unspecified() {
+                    (None, meta.port, None)
                 } else {
                     (Some(meta.local_ip.to_string()), meta.port, None)
                 }
+            } else if meta.local_ip.is_unspecified() {
+                (Some("127.0.0.1".to_string()), meta.port, None)
             } else {
                 (Some(meta.local_ip.to_string()), meta.port, None)
             }

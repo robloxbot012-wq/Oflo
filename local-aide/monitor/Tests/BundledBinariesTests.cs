@@ -78,14 +78,27 @@ public sealed class BundledBinariesTests
     public void PromptUi_HasNoManualClickToSelfHealButtonsOrHints()
     {
         string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", ".."));
-        string xaml = File.ReadAllText(Path.Combine(repoRoot, "local-aide", "monitor", "Controls", "UnifiedPromptControl.xaml"));
-        string cs = File.ReadAllText(Path.Combine(repoRoot, "local-aide", "monitor", "Controls", "UnifiedPromptControl.xaml.cs"));
-        string coord = File.ReadAllText(Path.Combine(repoRoot, "local-aide", "monitor", "Services", "JStackWorkflowCoordinator.cs"));
+        string monitorRoot = Path.Combine(repoRoot, "local-aide", "monitor");
+        string xaml = File.ReadAllText(Path.Combine(monitorRoot, "Controls", "UnifiedPromptControl.xaml"));
 
         Assert.DoesNotContain("SelfHealBtn", xaml, StringComparison.Ordinal);
         Assert.DoesNotContain("DiagnosticSelfHealBtn", xaml, StringComparison.Ordinal);
-        Assert.DoesNotContain("Content=\"Self-Heal\"", xaml, StringComparison.Ordinal);
-        Assert.DoesNotContain("click Self-Heal", cs, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain("Click Self-Heal", coord, StringComparison.OrdinalIgnoreCase);
+
+        foreach (string file in Directory.EnumerateFiles(monitorRoot, "*.*", SearchOption.AllDirectories))
+        {
+            if (!file.EndsWith(".cs", StringComparison.OrdinalIgnoreCase)
+                && !file.EndsWith(".xaml", StringComparison.OrdinalIgnoreCase))
+                continue;
+            string rel = Path.GetRelativePath(monitorRoot, file).Replace('\\', '/');
+            if (rel.StartsWith("Tests/", StringComparison.OrdinalIgnoreCase)
+                || rel.StartsWith("bin/", StringComparison.OrdinalIgnoreCase)
+                || rel.StartsWith("obj/", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            string text = File.ReadAllText(file);
+            Assert.False(text.Contains("Content=\"Self-Heal\"", StringComparison.Ordinal), $"Manual Self-Heal button found in {rel}");
+            Assert.False(text.Contains("click Self-Heal", StringComparison.OrdinalIgnoreCase), $"Manual 'click Self-Heal' hint found in {rel}");
+            Assert.False(text.Contains("trigger Self-Heal", StringComparison.OrdinalIgnoreCase), $"Manual 'trigger Self-Heal' hint found in {rel}");
+        }
     }
 }

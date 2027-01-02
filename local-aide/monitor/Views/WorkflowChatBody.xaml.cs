@@ -144,7 +144,7 @@ public partial class WorkflowChatBody : UserControl
             if (connHealth.State == ClusterConnectionState.AuthRejected)
                 messages.Add("[OFLO_ERR_AUTH_INVALID] Pairing token rejected by Main Server — re-pair in Settings → Network & Cluster.");
             else if (connHealth.State == ClusterConnectionState.Degraded && !connHealth.RouterReachable)
-                messages.Add($"[OFLO_ERR_ENGINE_UNAVAILABLE] Control reachable ({connHealth.ActiveServerIp}), but inference port :{connHealth.ActiveRouterPort} is unreachable — check firewall or click Self-Heal.");
+                messages.Add($"[OFLO_ERR_ENGINE_UNAVAILABLE] Control reachable ({connHealth.ActiveServerIp}), but inference port :{connHealth.ActiveRouterPort} is recovering automatically; verify LAN connectivity if this persists.");
             else if (connHealth.State == ClusterConnectionState.Disconnected && !string.IsNullOrWhiteSpace(connHealth.ActiveServerIp))
                 messages.Add($"[OFLO_ERR_RPC_DISCONNECTED] Main Server {connHealth.ActiveServerIp} unreachable — check Ethernet/LAN link.");
         }
