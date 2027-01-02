@@ -1537,6 +1537,16 @@ impl StandardGpuRuntime {
         })
     }
 
+    /// Reclaims dynamic MoE cache VRAM (and idle CPU KV state when idle) back to CUDA/Windows
+    /// under external VRAM pressure or when the engine is idle.
+    pub fn reclaim_vram_bytes(&mut self, target_release_bytes: u64, idle_mode: bool) -> u64 {
+        if idle_mode {
+            self.cpu_states.clear();
+        }
+        let min_keep = if idle_mode { 32 } else { 64 };
+        self.moe_pool.shrink_vram_bytes(target_release_bytes, min_keep)
+    }
+
     pub fn gpu_layer_count(&self) -> usize {
         self.gpu_layer_count
     }

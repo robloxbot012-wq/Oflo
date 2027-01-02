@@ -973,9 +973,9 @@ const WORKER_CONTAINER_TRAIN_LOG_FILE: &str = "worker-container-train.log";
 const WORKER_RPC_LOG_FILE: &str = "worker-rpc.log";
 const WORKER_SLOT_LOG_FILE: &str = "worker-slot.log";
 const RPC_MISSING_WAIT_MSG: &str =
-    "Waiting for llama.cpp RPC binary relay (training remains ready)";
+    "Waiting for Oflo RPC engine runtime (training remains ready)";
 const LLAMA_MISSING_WAIT_MSG: &str =
-    "Waiting for llama.cpp engine binary relay (training remains ready)";
+    "Waiting for Oflo native engine runtime (training remains ready)";
 
 #[derive(Debug, Clone)]
 struct CachedVenvProbe {
@@ -1432,11 +1432,51 @@ pub fn find_primary_gguf_in_dir(dir: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Validates that a named split GGUF shard (`*-00001-of-NNNNN.gguf`) has ALL `1..=N` sibling
+/// shard files present and non-empty in the same directory so `oflo-engine` is never launched
+/// against a partial/aborted download.
+fn is_complete_named_split_set(first_shard: &Path) -> bool {
+    let Some(dir) = first_shard.parent() else {
+        return false;
+    };
+    let Some(fname) = first_shard.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = fname.to_ascii_lowercase();
+    let Some(marker_pos) = lower.rfind("-00001-of-") else {
+        return true;
+    };
+    let after = &fname[marker_pos + "-00001-of-".len()..];
+    let Some(dot_pos) = after.rfind('.') else {
+        return false;
+    };
+    let total_str = &after[..dot_pos];
+    let ext_with_dot = &after[dot_pos..];
+    let Ok(total) = total_str.parse::<usize>() else {
+        return false;
+    };
+    if total <= 1 {
+        return true;
+    }
+    let width = total_str.len().max(5);
+    let prefix = &fname[..marker_pos];
+    for idx in 1..=total {
+        let sibling_name = format!("{prefix}-{idx:0width$}-of-{total:0width$}{ext_with_dot}");
+        let sibling_path = dir.join(&sibling_name);
+        match fs::metadata(&sibling_path) {
+            Ok(m) if m.is_file() && m.len() > 0 => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// Resolves a launchable GGUF path in `dir` for `oflo-engine`.
-/// When Ollama multi-shard blobs (`sha256-*` without `-00001-of-NNNNN.gguf` suffixes) are present,
-/// reads each shard's `split.no` / `split.count` GGUF header metadata and stages zero-copy NTFS
-/// hardlinks in `dir/staged-shards/model-00001-of-NNNNN.gguf` .. `model-NNNNN-of-NNNNN.gguf`
-/// so `oflo-engine` never fails with `invalid split file name`.
+/// Verifies split-shard completeness before returning any shard so incomplete/aborted downloads
+/// never launch `oflo-engine` into `OFLO_CLI_ERR_INCOMPLETE_SHARDS`.
+/// When multi-shard blobs without `-00001-of-NNNNN.gguf` suffixes are present, reads each shard's
+/// `split.no` / `split.count` GGUF header metadata and stages zero-copy NTFS hardlinks in
+/// `dir/staged-shards/model-00001-of-NNNNN.gguf` .. `model-NNNNN-of-NNNNN.gguf`.
 pub fn stage_gguf_shards_for_worker(dir: &Path) -> Option<PathBuf> {
     let entries = fs::read_dir(dir).ok()?;
     type RawShard = (PathBuf, u64, Option<(u16, u16)>);
@@ -1466,7 +1506,9 @@ pub fn stage_gguf_shards_for_worker(dir: &Path) -> Option<PathBuf> {
         }
         let len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         if ext == "gguf" && file_name.contains("-00001-of-") {
-            named_first.push((path, len));
+            if is_complete_named_split_set(&path) {
+                named_first.push((path, len));
+            }
         } else if ext == "gguf" || is_gguf_magic_file(&path) {
             let split = crate::gguf::read_gguf_split_info(&path);
             raw_shards.push((path, len, split));
@@ -1491,7 +1533,7 @@ pub fn stage_gguf_shards_for_worker(dir: &Path) -> Option<PathBuf> {
         .collect();
 
     if split_shards.is_empty() {
-        // Standalone GGUF(s): ignore auxiliary mmproj blobs and pick the largest model file.
+        // Standalone GGUF(s): ignore auxiliary mmproj blobs and incomplete named non-first shards.
         let mut candidates: Vec<RawShard> = raw_shards
             .into_iter()
             .filter(|(p, _, _)| {
@@ -1500,7 +1542,7 @@ pub fn stage_gguf_shards_for_worker(dir: &Path) -> Option<PathBuf> {
                     .and_then(|s| s.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                !n.contains("mmproj")
+                !n.contains("mmproj") && !n.contains("-of-00")
             })
             .collect();
         if candidates.is_empty() {
@@ -1508,6 +1550,15 @@ pub fn stage_gguf_shards_for_worker(dir: &Path) -> Option<PathBuf> {
         }
         candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         return Some(candidates[0].0.clone());
+    }
+
+    let expected_split_count = split_shards
+        .iter()
+        .filter_map(|(_, _, sp)| sp.map(|(_, cnt)| cnt as usize))
+        .max()
+        .unwrap_or(0);
+    if expected_split_count > 1 && split_shards.len() < expected_split_count {
+        return None;
     }
 
     // Multi-shard GGUF blobs without -00001-of-NNNNN.gguf names: stage zero-copy hardlinks
@@ -2553,7 +2604,20 @@ impl WorkerAgent {
     }
 
     fn list_all_cached_model_digests(&self) -> Vec<String> {
-        let mut digests = self.model_cache.list_cached_digests();
+        // Only advertise digests whose cached directory is not an incomplete/partial GGUF download
+        // (never advertise an aborted 1-of-5 multi-shard download as cached!).
+        let mut digests: Vec<String> = self
+            .model_cache
+            .list_cached_digests()
+            .into_iter()
+            .filter(|d| {
+                let dir = self.model_cache.digest_dir(d);
+                let has_files = fs::read_dir(&dir)
+                    .ok()
+                    .is_some_and(|mut rd| rd.any(|e| e.ok().is_some_and(|x| x.path().is_file())));
+                !has_files || stage_gguf_shards_for_worker(&dir).is_some()
+            })
+            .collect();
         let mut known_dirs: HashSet<PathBuf> = digests
             .iter()
             .map(|d| self.model_cache.digest_dir(d))
@@ -2564,7 +2628,7 @@ impl WorkerAgent {
                 if !path.is_dir() || known_dirs.contains(&path) {
                     continue;
                 }
-                if let Some(gguf_path) = find_primary_gguf_in_dir(&path) {
+                if let Some(gguf_path) = stage_gguf_shards_for_worker(&path) {
                     let Some(dir_name) = path.file_name().and_then(|n| n.to_str()) else {
                         continue;
                     };
@@ -2892,7 +2956,7 @@ impl WorkerAgent {
                 self.handles.lock().await.draft_retry.record_failure(Instant::now());
                 self.set_phase(
                     WorkerPhase::Error,
-                    Some(format!("Failed spawning draft llama-server: {e}")),
+                    Some(format!("Failed spawning draft oflo-engine: {e}")),
                 );
                 return false;
             }
@@ -2903,11 +2967,11 @@ impl WorkerAgent {
             let tail = read_log_tail(&self.workspace_root.join("logs").join(WORKER_SLOT_LOG_FILE), 8);
             self.set_phase(
                 WorkerPhase::Error,
-                Some(format!("Draft llama-server exited immediately: {tail}")),
+                Some(format!("Draft oflo-engine exited immediately: {tail}")),
             );
             return false;
         }
-        // Wait briefly for draft llama-server /health so coordinator doesn't fire into an unloaded port.
+        // Wait briefly for draft oflo-engine /health so coordinator doesn't fire into an unloaded port.
         let health_client = reqwest::Client::builder()
             .timeout(Duration::from_millis(800))
             .tcp_nodelay(true)
@@ -2923,7 +2987,7 @@ impl WorkerAgent {
                 let tail = read_log_tail(&self.workspace_root.join("logs").join(WORKER_SLOT_LOG_FILE), 8);
                 self.set_phase(
                     WorkerPhase::Error,
-                    Some(format!("Draft llama-server exited during load: {tail}")),
+                    Some(format!("Draft oflo-engine exited during load: {tail}")),
                 );
                 return false;
             }
@@ -3866,13 +3930,34 @@ impl WorkerAgent {
         {
             slot_plan.n_gpu_layers = gpu_layers;
         }
-        let llama_args = crate::strata::emit_llama_server_args(
-            &slot_plan,
-            "127.0.0.1",
-            local_llama_port,
-            &model_path.to_string_lossy(),
-            None,
-        );
+        let is_oflo_engine_bin = llama_exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("oflo-engine.exe") || n.eq_ignore_ascii_case("oflo-engine"));
+        let llama_args = if is_oflo_engine_bin {
+            vec![
+                "--host".to_string(),
+                "127.0.0.1".to_string(),
+                "--port".to_string(),
+                local_llama_port.to_string(),
+                "--model".to_string(),
+                model_path.to_string_lossy().into_owned(),
+                "-c".to_string(),
+                ctx_size.max(4096).to_string(),
+                "-ub".to_string(),
+                "2048".to_string(),
+                "--vram-cache-frac".to_string(),
+                "0.85".to_string(),
+            ]
+        } else {
+            crate::strata::emit_llama_server_args(
+                &slot_plan,
+                "127.0.0.1",
+                local_llama_port,
+                &model_path.to_string_lossy(),
+                None,
+            )
+        };
         let mut cmd = Command::new(&llama_exe);
         cmd.args(&llama_args);
         for (k, v) in crate::strata::emit_llama_server_env(&slot_plan) {
@@ -3888,20 +3973,26 @@ impl WorkerAgent {
             Ok(c) => c,
             Err(e) => {
                 self.handles.lock().await.slot_retry.record_failure(Instant::now());
-                self.set_phase(WorkerPhase::Error, Some(format!("Failed spawning llama-server: {e}")));
+                self.set_phase(WorkerPhase::Error, Some(format!("Failed spawning worker oflo-engine: {e}")));
                 return false;
             }
         };
-        // Real HTTP /health readiness gate on local llama-server (up to 30s) before advertising SlotServing.
+        // Real HTTP /health readiness gate on local oflo-engine (up to 30s) before advertising SlotServing.
         let health_url = format!("http://127.0.0.1:{local_llama_port}/health");
         let slot_ready_deadline = Instant::now() + Duration::from_secs(30);
         let mut http_ready = false;
         while Instant::now() < slot_ready_deadline {
             if !child.is_alive() {
                 self.handles.lock().await.slot_retry.record_failure(Instant::now());
+                let tail = read_log_tail(&self.workspace_root.join("logs").join(WORKER_SLOT_LOG_FILE), 4);
+                let msg = if tail.trim().is_empty() {
+                    "Worker oflo-engine exited immediately after launch (check worker-slot.log)".to_string()
+                } else {
+                    format!("Worker oflo-engine exited immediately after launch: {tail}")
+                };
                 self.set_phase_with_domain(
                     WorkerPhase::Error,
-                    Some("Worker llama-server exited immediately after launch (check worker-slot.log)".to_string()),
+                    Some(msg),
                     Some(WorkerErrorDomain::Inference),
                 );
                 return false;
@@ -3923,11 +4014,15 @@ impl WorkerAgent {
         if !http_ready {
             child.terminate_now();
             self.handles.lock().await.slot_retry.record_failure(Instant::now());
+            let tail = read_log_tail(&self.workspace_root.join("logs").join(WORKER_SLOT_LOG_FILE), 4);
+            let msg = if tail.trim().is_empty() {
+                format!("Worker oflo-engine did not pass /health on :{local_llama_port} within 30s (check worker-slot.log)")
+            } else {
+                format!("Worker oflo-engine did not pass /health on :{local_llama_port} within 30s: {tail}")
+            };
             self.set_phase_with_domain(
                 WorkerPhase::Error,
-                Some(format!(
-                    "Worker llama-server did not pass /health on :{local_llama_port} within 30s (check worker-slot.log)"
-                )),
+                Some(msg),
                 Some(WorkerErrorDomain::Inference),
             );
             return false;
@@ -4655,6 +4750,33 @@ impl WorkerAgent {
             *self.active_work_unit.lock().unwrap_or_else(|e| e.into_inner()),
             WorkUnitSpec::Standby
         );
+        // Never attempt to pull a model larger than the worker's safe disk cache cap or live
+        // workspace drive free space (e.g. a 465 GB multi-shard model onto a 100 GB drive):
+        // skip cleanly in Ready state with zero partial downloads and zero disk-full errors.
+        let cache_cap = self.model_cache.cap_bytes();
+        if manifest.total_bytes > cache_cap {
+            self.set_sync_progress_pct(None);
+            if is_standby {
+                self.set_phase(WorkerPhase::Ready, None);
+            }
+            return;
+        }
+        if manifest.total_bytes >= 64 * 1024 * 1024 {
+            let drives = crate::cluster::profiler::probe_fixed_storage_drives(false);
+            let ws_lower = self.workspace_root.to_string_lossy().to_ascii_lowercase();
+            if let Some(drv) = drives.iter().find(|d| {
+                !d.drive_root.is_empty() && ws_lower.starts_with(&d.drive_root.to_ascii_lowercase())
+            }) {
+                let need_bytes = manifest.total_bytes.saturating_add(8 * 1024 * 1024 * 1024);
+                if drv.free_bytes < need_bytes {
+                    self.set_sync_progress_pct(None);
+                    if is_standby {
+                        self.set_phase(WorkerPhase::Ready, None);
+                    }
+                    return;
+                }
+            }
+        }
         if is_standby {
             self.set_phase(WorkerPhase::SyncingModel, None);
         }

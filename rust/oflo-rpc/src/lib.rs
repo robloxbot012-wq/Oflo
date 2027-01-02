@@ -6,11 +6,17 @@
 
 pub mod client;
 pub mod failover;
+pub mod moe_client;
 pub mod pipeline;
 pub mod protocol;
 pub mod server;
 
 pub use client::{MicroBatchStageReq, OfloRpcClient, OfloRpcClientConfig, OfloRpcClientStats};
+pub use moe_client::{
+    decode_exec_moe_request, encode_exec_moe_request, ExecMoeExpertsHeader, RemoteMoePeerClient,
+    StoreExpertMeta, StoreExpertResponse, STORE_STATUS_BUDGET_FULL, STORE_STATUS_OK,
+    STORE_STATUS_UNSUPPORTED,
+};
 pub use failover::{
     FailoverAction, PeerFailoverConfig, PeerFailoverSnapshot, PeerFailoverStateMachine,
     PeerHealthState,

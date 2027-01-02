@@ -1963,3 +1963,100 @@ fn five_pc_mixed_link_matrix_achieves_positive_scaling_with_zero_wifi_latency_re
         "Surplus Ethernet PCs beyond pooled VRAM need should scale parallel slots"
     );
 }
+
+#[test]
+fn dsv41_oversized_assigns_remote_moe_vram_tier_to_16gb_and_8gb_workers_without_disk_copy() {
+    let server = ClusterNodeCapability {
+        node_id: "server-pro4000".into(),
+        host_name: "SERVERPC".into(),
+        role: "server".into(),
+        contribute_hardware: true,
+        online: true,
+        gpu_name: "NVIDIA RTX PRO 4000 Blackwell".into(),
+        vram_total_mb: 24_467,
+        vram_free_mb: 22_000,
+        ram_total_mb: 32_768,
+        link_class: WireLinkClass::EthernetSwitch,
+        preferred_ip: "192.168.0.101".into(),
+        llama_cpp_ready: true,
+        rpc_server_ready: true,
+        ..Default::default()
+    };
+
+    let worker_5080 = ClusterNodeCapability {
+        node_id: "worker-5080".into(),
+        host_name: "DESKTOP-UG77E1I".into(),
+        role: "host".into(),
+        contribute_hardware: true,
+        online: true,
+        gpu_name: "NVIDIA GeForce RTX 5080".into(),
+        vram_total_mb: 16_303,
+        vram_free_mb: 14_500,
+        ram_total_mb: 32_768,
+        free_disk_gb: 100.0, // Way smaller than 465 GB model!
+        link_class: WireLinkClass::EthernetSwitch,
+        preferred_ip: "192.168.0.49".into(),
+        llama_cpp_ready: true,
+        rpc_server_ready: true,
+        ..Default::default()
+    };
+
+    let worker_8gb_wifi = ClusterNodeCapability {
+        node_id: "worker-8gb-wifi".into(),
+        host_name: "LAPTOP-8GB".into(),
+        role: "host".into(),
+        contribute_hardware: true,
+        online: true,
+        gpu_name: "RTX 4060 8GB".into(),
+        vram_total_mb: 8_192,
+        vram_free_mb: 7_200,
+        ram_total_mb: 16_384,
+        free_disk_gb: 40.0,
+        link_class: WireLinkClass::LanWifi,
+        preferred_ip: "192.168.0.55".into(),
+        llama_cpp_ready: true,
+        rpc_server_ready: true,
+        ..Default::default()
+    };
+
+    let plan = plan_inference_pool_with_options(
+        1,
+        "192.168.0.101",
+        "tok-dsv41",
+        &server,
+        &[worker_5080, worker_8gb_wifi],
+        "gguf/DeepSeek-V4.1-Flash-1214-UD-IQ1_S",
+        "sha256:dsv41",
+        477_000, // 465.9 GB oversized MoE
+        2_048,
+        1,
+        8_192,
+        &InferencePoolOptions {
+            model_layers: Some(40),
+            is_moe: true,
+            ..Default::default()
+        },
+    );
+
+    assert_eq!(plan.rpc_endpoints.len(), 2, "Both 16GB wired and 8GB Wi-Fi workers must join Remote MoE VRAM Tier");
+    assert!(plan.rpc_endpoints.iter().any(|ep| ep == "192.168.0.49:50052"));
+    assert!(plan.rpc_endpoints.iter().any(|ep| ep == "192.168.0.55:50052"));
+    for a in plan.assignments.iter().filter(|a| a.node_id != "server-pro4000") {
+        assert!(
+            matches!(a.work_unit, WorkUnitSpec::RpcBackbone { .. }),
+            "Worker {} must get RpcBackbone (zero 465GB disk copy), got {:?}",
+            a.node_id,
+            a.work_unit
+        );
+    }
+    let w5080_act = plan
+        .node_activities
+        .iter()
+        .find(|n| n.node_id == "worker-5080")
+        .expect("worker-5080 activity");
+    assert!(
+        w5080_act.precise_activity.contains("Remote MoE VRAM Tier"),
+        "Expected Remote MoE VRAM Tier label, got: {}",
+        w5080_act.precise_activity
+    );
+}

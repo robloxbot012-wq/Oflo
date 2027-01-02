@@ -554,12 +554,27 @@ impl DeepSeek41LayerKvCache {
         self.pending_count == ratio
     }
 
+    /// True sequence length represented by this layer's cache, covering BOTH raw KV layers
+    /// (`raw_len`) AND compressed-only `kv_source_layer`s where `raw_len == 0` and tokens are
+    /// stored exclusively in `comp_k[..comp_len]` + `pending_kv[..pending_count]`.
+    #[inline]
+    pub fn effective_raw_len(&self, ratio: usize) -> usize {
+        let comp_raw = if ratio > 0 {
+            self.comp_len
+                .saturating_mul(ratio)
+                .saturating_add(self.pending_count)
+        } else {
+            0
+        };
+        self.raw_len.max(comp_raw)
+    }
+
     /// Non-mutating pre-flight check verifying whether [`Self::rollback`] to `new_raw_len`
     /// can succeed without resetting the cache (used by [`CpuTypedState::try_rollback`] to keep
     /// multi-layer rollback atomic before mutating any layer).
     pub fn can_rollback(&self, new_raw_len: usize, ratio: usize) -> bool {
         if new_raw_len == 0
-            || new_raw_len >= self.raw_len
+            || new_raw_len >= self.effective_raw_len(ratio)
             || ratio == 0
             || (self.comp_len == 0 && self.pending_count == 0)
         {
@@ -583,9 +598,6 @@ impl DeepSeek41LayerKvCache {
     /// - If truncation exceeds ring depth, safely resets the cache to empty and returns `Err(...)`
     ///   so callers can trigger clean re-prefill instead of silently corrupting group alignment.
     pub fn rollback(&mut self, new_raw_len: usize, ratio: usize) -> Result<(), String> {
-        if new_raw_len >= self.raw_len {
-            return Ok(());
-        }
         if new_raw_len == 0 {
             self.raw_len = 0;
             self.comp_len = 0;
@@ -597,7 +609,12 @@ impl DeepSeek41LayerKvCache {
             self.last_cand_blocks.clear();
             return Ok(());
         }
-        self.raw_len = new_raw_len;
+        if new_raw_len >= self.effective_raw_len(ratio) {
+            return Ok(());
+        }
+        self.raw_len = self.raw_len.min(new_raw_len);
+        self.last_topk.clear();
+        self.last_cand_blocks.clear();
         if ratio == 0 || (self.comp_len == 0 && self.pending_count == 0) {
             return Ok(());
         }
@@ -2491,5 +2508,38 @@ mod tests {
         assert!(max_idx_diff < 1e-5, "indexer score diff={max_idx_diff}");
         assert_eq!(tk1, tk2, "indexer top-k mismatch");
         assert_eq!(cb1, cb2, "indexer candidate blocks mismatch");
+    }
+
+    #[test]
+    fn compressed_only_kv_layer_rollback_truncates_comp_len_when_raw_len_is_zero() {
+        let mut cache = DeepSeek41LayerKvCache::new(8, 4, 128, 64, 2);
+        assert_eq!(cache.raw_len, 0);
+        // Simulate 40 tokens pushed ONLY into compressed KV (`raw_len` stays 0, `comp_len` reaches 20).
+        for g in 0..20 {
+            let pos = g * 2;
+            let kv0 = vec![pos as f32; 8];
+            let kv1 = vec![(pos + 1) as f32; 8];
+            let sc = vec![1.0_f32; 8];
+            assert!(!cache.push_pending(pos, 2, &kv0, &sc));
+            assert!(cache.push_pending(pos + 1, 2, &kv1, &sc));
+            cache.comp_pos.push(pos);
+            cache.comp_len += 1;
+            cache.pending_count = 0;
+        }
+        assert_eq!(cache.raw_len, 0);
+        assert_eq!(cache.comp_len, 20);
+        assert_eq!(cache.effective_raw_len(2), 40);
+
+        // Rolling back to even prefix 28 MUST truncate `comp_len` from 20 -> 14 (not no-op!).
+        assert!(cache.can_rollback(28, 2));
+        cache.rollback(28, 2).expect("even rollback to 28");
+        assert_eq!(cache.raw_len, 0);
+        assert_eq!(cache.comp_len, 14);
+        assert_eq!(cache.comp_pos.len(), 14);
+
+        // Rolling back to 0 MUST clear `comp_len` completely.
+        cache.rollback(0, 2).expect("reset rollback to 0");
+        assert_eq!(cache.comp_len, 0);
+        assert!(cache.comp_pos.is_empty());
     }
 }

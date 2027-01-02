@@ -4752,7 +4752,7 @@ impl ClusterSupervisorState {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .take();
-            let Some((pending_gen, next_payload)) = next else {
+            let Some((pending_gen, mut next_payload)) = next else {
                 break;
             };
             let last_sent = self
@@ -4760,6 +4760,18 @@ impl ClusterSupervisorState {
                 .load(std::sync::atomic::Ordering::Acquire);
             if pending_gen <= last_sent {
                 continue;
+            }
+            // Never advertise remote SlotWorkers into jstack-router until their worker lease
+            // actually reports `SlotServing` (passed /health on :11442), preventing dead-backend
+            // routing stalls and circuit-breaker timeouts during startup or worker errors.
+            if !next_payload.workers.is_empty() {
+                let active_leases = self.lease_registry.active_leases(Utc::now());
+                next_payload.workers.retain(|w| {
+                    active_leases.iter().any(|l| {
+                        l.node_id == w.node_id
+                            && l.capability.worker_phase == WorkerPhase::SlotServing
+                    })
+                });
             }
             let url = self
                 .router_push_url

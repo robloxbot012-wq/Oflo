@@ -535,8 +535,15 @@ where
     fn push_router_backends(
         &self,
         router_base_url: String,
-        payload: RouterBackendsPushPayload,
+        mut payload: RouterBackendsPushPayload,
     ) -> BoxFuture<'_, Result<(), String>> {
+        // Gate remote SlotWorkers on live `SlotServing` readiness so jstack-router never routes
+        // prompts to an unready or failed worker port (:11442).
+        if !payload.workers.is_empty() {
+            payload
+                .workers
+                .retain(|w| (self.draft_ready_fn)(std::slice::from_ref(&w.node_id)));
+        }
         let client = self.http.clone();
         Box::pin(async move {
             let base = router_base_url.trim().trim_end_matches('/');

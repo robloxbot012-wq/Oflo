@@ -759,6 +759,34 @@ impl GpuMoeExpertPool {
         true
     }
 
+    /// Elastic VRAM reclamation: frees unused pre-allocated `free_slots` first, then evicts
+    /// coldest resident expert buffers down to `min_keep_entries` so GDDR7 VRAM is returned
+    /// immediately to Windows when idle or when external/background processes need VRAM.
+    pub fn shrink_vram_bytes(&mut self, target_release_bytes: u64, min_keep_entries: usize) -> u64 {
+        if target_release_bytes == 0 || (self.free_slots.is_empty() && self.entries.len() <= min_keep_entries) {
+            return 0;
+        }
+        let mut released = 0u64;
+        while released < target_release_bytes {
+            let Some(buf) = self.free_slots.pop() else {
+                break;
+            };
+            released = released.saturating_add(buf.len() as u64);
+            drop(buf);
+        }
+        while released < target_release_bytes && self.entries.len() > min_keep_entries {
+            let Some(old_k) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(old_w) = self.entries.remove(&old_k) {
+                released = released.saturating_add(old_w.buf.len() as u64);
+                drop(old_w);
+            }
+        }
+        self.max_entries = self.entries.len() + self.free_slots.len();
+        released
+    }
+
     #[inline]
     unsafe fn launch_slice_gemv(
         dispatcher: &KernelDispatcher,

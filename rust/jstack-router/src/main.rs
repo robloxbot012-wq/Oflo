@@ -1496,7 +1496,7 @@ const UPSTREAM_RETRY_DELAYS_MS: [u64; 3] = [0, 25, 150];
 
 fn build_upstream_client() -> reqwest::Client {
     reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
+        .connect_timeout(Duration::from_millis(1200))
         .read_timeout(Duration::from_secs(90))
         .pool_idle_timeout(Duration::from_secs(90))
         .pool_max_idle_per_host(32)

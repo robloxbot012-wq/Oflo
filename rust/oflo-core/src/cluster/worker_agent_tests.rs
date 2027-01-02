@@ -1390,6 +1390,27 @@ fn stage_gguf_shards_for_worker_orders_split_shards_and_ignores_mmproj() {
     fs::write(d2.join("mmproj-vision.gguf"), build_minimal_gguf(None, 800)).unwrap();
     let single = stage_gguf_shards_for_worker(d2).expect("should pick standalone model");
     assert_eq!(single, d2.join("sha256-main"));
+
+    // Incomplete named split set (only shard 1 of 5 + .part file) MUST return None so oflo-engine
+    // is never launched on an aborted/partial download.
+    let tmp3 = tempfile::tempdir().unwrap();
+    let d3 = tmp3.path();
+    fs::write(d3.join("DeepSeek-V4.1-00001-of-00005.gguf"), build_minimal_gguf(Some((0, 5)), 64)).unwrap();
+    fs::write(d3.join("DeepSeek-V4.1-00002-of-00005.gguf.abcd.part"), b"partial").unwrap();
+    assert!(
+        stage_gguf_shards_for_worker(d3).is_none(),
+        "incomplete 1-of-5 named shard set must never be staged"
+    );
+    // Once all 5 shards exist, stage_gguf_shards_for_worker returns shard 1 cleanly.
+    for idx in 2..=5 {
+        fs::write(
+            d3.join(format!("DeepSeek-V4.1-{idx:05}-of-00005.gguf")),
+            build_minimal_gguf(Some(((idx - 1) as u16, 5)), 64),
+        )
+        .unwrap();
+    }
+    let full = stage_gguf_shards_for_worker(d3).expect("complete 5-of-5 set should stage");
+    assert!(full.ends_with("DeepSeek-V4.1-00001-of-00005.gguf"));
 }
 
 #[tokio::test]

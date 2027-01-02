@@ -21,6 +21,7 @@ pub mod http_server;
 pub mod hw_profile;
 pub mod parity_tap;
 pub mod reasoning;
+pub mod remote_moe;
 pub mod runtime_cpu_typed;
 pub mod runtime_mla_gpu;
 pub mod runtime_std_gpu;
@@ -44,6 +45,7 @@ pub use expert_io::{
 };
 pub use gpu_moe_pool::{GpuMoeExpertPool, GpuMoeSliceLoader, GpuWeightSlice, MoeSliceKey};
 pub use parity_tap::{ParityStage, ParityTapEvent, ParityTapSink, RecordingParityTapSink};
+pub use remote_moe::RemoteMoePool;
 pub use runtime_cpu_typed::{
     embed_tokens_typed, forward_contract_layer_range, forward_token_typed, lm_head_typed,
     CpuTypedScratch, CpuTypedState, CpuTypedWeightReader,

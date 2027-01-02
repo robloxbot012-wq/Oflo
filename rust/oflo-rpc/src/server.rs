@@ -818,6 +818,35 @@ pub trait StageExecutor: Send + Sync {
         seq_id: u32,
         payload: CheckpointSsmPayload,
     ) -> Result<u16, (RpcErrorCode, String)>;
+
+    /// Stores a quantized MoE expert weight triple into the worker's GDDR7 VRAM cache
+    /// (`OpKind::StoreExpert`). Default returns `STORE_STATUS_UNSUPPORTED`.
+    fn store_expert(
+        &self,
+        _req_payload: &[u8],
+        out_payload: &mut Vec<u8>,
+    ) -> Result<(), (RpcErrorCode, String)> {
+        crate::moe_client::StoreExpertResponse {
+            status: crate::moe_client::STORE_STATUS_UNSUPPORTED,
+            resident_experts: 0,
+            vram_used_mb: 0,
+            vram_free_mb: 0,
+        }
+        .encode_into(out_payload);
+        Ok(())
+    }
+
+    /// Executes 1..=64 resident MoE experts on the worker's GPU (`OpKind::ExecMoeExperts`).
+    /// Default returns `executed_mask = 0` so coordinator fails open cleanly on local CPU.
+    fn exec_moe_experts(
+        &self,
+        _req_payload: &[u8],
+        out_payload: &mut Vec<u8>,
+    ) -> Result<(), (RpcErrorCode, String)> {
+        out_payload.clear();
+        out_payload.extend_from_slice(&0u64.to_le_bytes());
+        Ok(())
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -1414,6 +1443,56 @@ async fn handle_connection(
                     .await?;
                 }
             },
+            OpKind::StoreExpert => {
+                legacy_scratch.clear();
+                match executor.store_expert(req_payload, legacy_scratch) {
+                    Ok(()) => {
+                        tx_buf.write_payload(legacy_scratch)?;
+                        let mut rh = RpcStageFrameHeader::new(OpKind::ResponseOk, active_epoch);
+                        rh.flags = flags::IS_RESPONSE;
+                        rh.payload_bytes = tx_buf.payload_len() as u32;
+                        write_pinned_frame(&mut stream, &rh, tx_buf, &metrics).await?;
+                    }
+                    Err((code, msg)) => {
+                        write_error_frame(
+                            &mut stream,
+                            &header,
+                            active_epoch,
+                            code,
+                            msg,
+                            tx_buf,
+                            legacy_scratch,
+                            &metrics,
+                        )
+                        .await?;
+                    }
+                }
+            }
+            OpKind::ExecMoeExperts => {
+                legacy_scratch.clear();
+                match executor.exec_moe_experts(req_payload, legacy_scratch) {
+                    Ok(()) => {
+                        tx_buf.write_payload(legacy_scratch)?;
+                        let mut rh = RpcStageFrameHeader::new(OpKind::ResponseOk, active_epoch);
+                        rh.flags = flags::IS_RESPONSE;
+                        rh.payload_bytes = tx_buf.payload_len() as u32;
+                        write_pinned_frame(&mut stream, &rh, tx_buf, &metrics).await?;
+                    }
+                    Err((code, msg)) => {
+                        write_error_frame(
+                            &mut stream,
+                            &header,
+                            active_epoch,
+                            code,
+                            msg,
+                            tx_buf,
+                            legacy_scratch,
+                            &metrics,
+                        )
+                        .await?;
+                    }
+                }
+            }
             OpKind::ForwardStage => {
                 metrics
                     .forward_stage_frames

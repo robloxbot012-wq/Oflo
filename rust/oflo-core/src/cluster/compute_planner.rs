@@ -3463,11 +3463,16 @@ pub fn plan_inference_pool_with_options(
                 && rpc_worker_beats_local_latency(primary_node, w, initial_spill_mb, opts)
         });
     // DeepSeek-V4.1 uses cross-layer KV sharing + lagged 4-stream mHC + Engram + fused GDDR7
-    // `dsv41_gpu_trunk`, so serial RPC stage-splitting degrades both parity and latency;
-    // scale it via zero-hop Parallel Replica SlotWorkers instead.
-    let want_pipeline_rpc = !is_dsv41_cross_layer_kv
-        && (opts.force_pipeline_pool
-            || (!fits_primary_solo && (!strata_chose_solo_offload || any_worker_relieves_nvme)));
+    // `dsv41_gpu_trunk`, so serial RPC stage-splitting is skipped. Instead, when the model spills
+    // beyond primary VRAM (`!fits_primary_solo`), ANY RPC-ready worker GPU (>= 2 GB usable VRAM,
+    // regardless of card speed or link mix) joins as a zero-disk-copy **Remote GDDR7 MoE Expert
+    // Tier (`VramRemote`)** over `oflo-rpc`, guarded at runtime by the closed-loop Latency Floor
+    // Gate so even a slow 8 GB card or congested Wi-Fi can never slow down solo execution!
+    let want_remote_moe_vram_tier = is_dsv41_cross_layer_kv && !fits_primary_solo;
+    let want_pipeline_rpc = want_remote_moe_vram_tier
+        || (!is_dsv41_cross_layer_kv
+            && (opts.force_pipeline_pool
+                || (!fits_primary_solo && (!strata_chose_solo_offload || any_worker_relieves_nvme))));
 
     if want_pipeline_rpc {
         // Pool ALL contributing RPC-ready workers (Ethernet, Wi-Fi, or any mix; wired prioritized first).
@@ -3487,8 +3492,8 @@ pub fn plan_inference_pool_with_options(
             let w_ram_usable = (w.ram_total_mb as f64) * 0.65;
             let remaining_spill_mb = (needed_mb - pooled_vram).max(0.0);
             let need_more_rpc = opts.force_pipeline_pool || remaining_spill_mb > 0.0;
-            let rpc_latency_ok =
-                rpc_worker_beats_local_latency(primary_node, w, remaining_spill_mb, opts);
+            let rpc_latency_ok = want_remote_moe_vram_tier
+                || rpc_worker_beats_local_latency(primary_node, w, remaining_spill_mb, opts);
             let can_full_gpu = w_usable >= (model_gguf_mb as f64 + 1024.0);
             let can_partial_offload = w_usable >= 4096.0
                 && (w_usable + w_ram_usable) >= (model_gguf_mb as f64 + 2048.0);
@@ -3702,11 +3707,13 @@ pub fn plan_inference_pool_with_options(
             let can_full_gpu = w_usable >= (model_gguf_mb as f64 + 1024.0);
             let can_partial_offload = w_usable >= 4096.0
                 && (w_usable + w_ram_usable) >= (model_gguf_mb as f64 + 2048.0);
-            let has_model_or_disk = w.cached_model_digests.iter().any(|d| !model_digest.is_empty() && d == model_digest)
-                || w.free_disk_gb <= 0.0
-                || (w.free_disk_gb * 1024.0) >= (model_gguf_mb as f64 + 4096.0);
-            let can_dsv41_nvme_replica =
-                is_dsv41_cross_layer_kv && w_usable >= 8192.0 && has_model_or_disk;
+            let has_cached_model = !model_digest.is_empty()
+                && w.cached_model_digests.iter().any(|d| d == model_digest);
+            let has_disk_for_replica = w.free_disk_gb > 0.0
+                && (w.free_disk_gb * 1024.0) >= (model_gguf_mb as f64 + 16384.0);
+            let can_dsv41_nvme_replica = is_dsv41_cross_layer_kv
+                && w_usable >= 8192.0
+                && (has_cached_model || has_disk_for_replica);
 
             if draft_assignment.is_none()
                 && !opts.draft_demoted
@@ -3999,12 +4006,36 @@ pub fn plan_inference_pool_with_options(
             });
 
             if is_rpc {
+                let effective_alloc_mb = if want_remote_moe_vram_tier {
+                    safe_usable_vram_mb(node_ref).min(node_ref.vram_total_mb)
+                } else {
+                    allocated_mb
+                };
                 let vram_pct = if node_ref.vram_total_mb > 0 {
-                    ((allocated_mb as f64 / node_ref.vram_total_mb as f64) * 100.0).clamp(0.0, 100.0)
+                    ((effective_alloc_mb as f64 / node_ref.vram_total_mb as f64) * 100.0)
+                        .clamp(0.0, 100.0)
                 } else {
                     0.0
                 };
                 let pct_split = (weight_val * 100.0).round();
+                let rpc_port = if node_ref.rpc_server_port > 0 {
+                    node_ref.rpc_server_port
+                } else {
+                    DEFAULT_RPC_GUARD_PORT
+                };
+                let activity_desc = if want_remote_moe_vram_tier {
+                    format!(
+                        "Remote MoE VRAM Tier · {} GDDR ({vram_pct:.0}% pool, :{rpc_port})",
+                        format_gb(effective_alloc_mb),
+                    )
+                } else {
+                    format!(
+                        "Pipeline Stage {}/{total_stages} · Layers {layer_start}-{} ({pct_split:.0}% split, {}) · RPC Worker ({dev_label})",
+                        stage_idx + 1,
+                        layer_end.saturating_sub(1),
+                        format_gb(allocated_mb),
+                    )
+                };
                 worker_activities.insert(
                     node_ref.node_id.clone(),
                     NodeActivitySummary {
@@ -4021,15 +4052,10 @@ pub fn plan_inference_pool_with_options(
                         },
                         vram_total_mb: node_ref.vram_total_mb,
                         link_class: node_ref.link_class,
-                        precise_activity: format!(
-                            "Pipeline Stage {}/{total_stages} · Layers {layer_start}-{} ({pct_split:.0}% split, {}) · RPC Worker ({dev_label})",
-                            stage_idx + 1,
-                            layer_end.saturating_sub(1),
-                            format_gb(allocated_mb),
-                        ),
+                        precise_activity: activity_desc,
                         expected_vram_load_pct: (vram_pct * 10.0).round() / 10.0,
-                        expected_compute_load_pct: 70.0,
-                        allocated_vram_mb: allocated_mb,
+                        expected_compute_load_pct: if want_remote_moe_vram_tier { 75.0 } else { 70.0 },
+                        allocated_vram_mb: effective_alloc_mb,
                         stage_index: Some(stage_idx),
                         total_stages: Some(total_stages),
                     },
@@ -4072,12 +4098,21 @@ pub fn plan_inference_pool_with_options(
             },
             vram_total_mb: primary_node.vram_total_mb,
             link_class: primary_node.link_class,
-            precise_activity: format!(
-                "Pipeline Stage 1/{total_stages} · Layers {}-{} ({pct_split:.0}% split, {}) · Primary RPC Host (CUDA0)",
-                stage0.layer_start,
-                stage0.layer_end.saturating_sub(1),
-                format_gb(stage0.allocated_vram_mb),
-            ),
+            precise_activity: if want_remote_moe_vram_tier {
+                format!(
+                    "Cluster Server · Local Trunk + {} Remote MoE GPU{} ({} local)",
+                    rpc_workers.len(),
+                    if rpc_workers.len() == 1 { "" } else { "s" },
+                    format_gb(primary_usable_mb),
+                )
+            } else {
+                format!(
+                    "Pipeline Stage 1/{total_stages} · Layers {}-{} ({pct_split:.0}% split, {}) · Primary RPC Host (CUDA0)",
+                    stage0.layer_start,
+                    stage0.layer_end.saturating_sub(1),
+                    format_gb(stage0.allocated_vram_mb),
+                )
+            },
             expected_vram_load_pct: (vram_pct * 10.0).round() / 10.0,
             expected_compute_load_pct: 85.0,
             allocated_vram_mb: stage0.allocated_vram_mb,

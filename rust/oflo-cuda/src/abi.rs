@@ -159,6 +159,37 @@ pub enum OfloQuantFormat {
 }
 
 impl OfloQuantFormat {
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::F32),
+            1 => Some(Self::F16),
+            2 => Some(Self::Q4_0),
+            3 => Some(Self::Q4_1),
+            6 => Some(Self::Q5_0),
+            7 => Some(Self::Q5_1),
+            8 => Some(Self::Q8_0),
+            10 => Some(Self::Q2K),
+            11 => Some(Self::Q3K),
+            12 => Some(Self::Q4K),
+            13 => Some(Self::Q5K),
+            14 => Some(Self::Q6K),
+            16 => Some(Self::IQ2XXS),
+            17 => Some(Self::IQ2XS),
+            18 => Some(Self::IQ3XXS),
+            19 => Some(Self::IQ1S),
+            20 => Some(Self::IQ4NL),
+            21 => Some(Self::IQ3S),
+            22 => Some(Self::IQ2S),
+            23 => Some(Self::IQ4XS),
+            29 => Some(Self::IQ1M),
+            30 => Some(Self::BF16),
+            39 => Some(Self::MXFP4),
+            40 => Some(Self::NVFP4),
+            43 => Some(Self::FP8E4M3),
+            _ => None,
+        }
+    }
+
     pub const fn raw_block_elems(self) -> u32 {
         match self {
             Self::F32 | Self::F16 | Self::BF16 | Self::FP8E4M3 => 1,
@@ -265,6 +296,18 @@ pub enum OfloWeightLayout {
     Tile128Soa = 1,
     Sm120Mxf4Mma = 2,
     Sm100Tcgen05 = 3,
+}
+
+impl OfloWeightLayout {
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::RawGguf),
+            1 => Some(Self::Tile128Soa),
+            2 => Some(Self::Sm120Mxf4Mma),
+            3 => Some(Self::Sm100Tcgen05),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

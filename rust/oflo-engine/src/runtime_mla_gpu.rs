@@ -24,6 +24,7 @@ use crate::dsv41_gpu_trunk::{Dsv41GpuDeviceBuffers, Dsv41GpuMatrixRef};
 use crate::gpu_moe_pool::{GpuMoeExpertPool, GpuMoeSliceLoader};
 use crate::http_server::EngineTelemetry;
 use crate::parity_tap::{emit_parity_tap, ParityStage, ParityTapSink};
+use crate::remote_moe::{RemoteExpertUploadRef, RemoteMoeBatchExec, RemoteMoePool};
 use crate::runtime_cpu_typed::{
     apply_ffn_activation_f32, forward_contract_layer_range, forward_dsv41_trunk,
     forward_dsv41_trunk_batch, forward_standard_layer, lm_head_typed, CpuTypedScratch,
@@ -658,6 +659,54 @@ impl GpuMoeSlicePool {
         }
     }
 
+    /// Elastic GDDR7 VRAM reclamation: syncs pending async copy stream, frees unused `free_slots`
+    /// first, then evicts coldest (lowest-hit) resident MoE slices down to `min_keep_entries` so
+    /// CUDA immediately hands freed VRAM back to Windows/background apps and prevents WDDM spill.
+    pub(crate) fn shrink_vram_bytes(
+        &mut self,
+        target_release_bytes: u64,
+        min_keep_entries: usize,
+    ) -> u64 {
+        if target_release_bytes == 0 {
+            return 0;
+        }
+        self.sync_async_uploads();
+        let mut released = 0u64;
+        while released < target_release_bytes {
+            let Some(buf) = self.free_slots.pop() else {
+                break;
+            };
+            released = released.saturating_add(buf.len() as u64);
+            drop(buf);
+        }
+        if released < target_release_bytes && self.entries.len() > min_keep_entries {
+            // Evict lowest-hit-count (coldest) slices first so hot experts stay warm!
+            let mut ranked: Vec<((TensorId, usize), u32)> = self
+                .entries
+                .iter()
+                .map(|(k, w)| (*k, self.hit_counts.get(k).copied().unwrap_or(w.hits)))
+                .collect();
+            ranked.sort_by_key(|&(_, h)| h);
+            let mut evicted_keys: std::collections::HashSet<(TensorId, usize)> =
+                std::collections::HashSet::new();
+            for (k, _) in ranked {
+                if released >= target_release_bytes || self.entries.len() <= min_keep_entries {
+                    break;
+                }
+                if let Some(w) = self.entries.remove(&k) {
+                    released = released.saturating_add(w.buf.len() as u64);
+                    evicted_keys.insert(k);
+                    drop(w);
+                }
+            }
+            if !evicted_keys.is_empty() {
+                self.order.retain(|k| !evicted_keys.contains(k));
+            }
+        }
+        self.max_entries = self.entries.len() + self.free_slots.len();
+        released
+    }
+
     /// Cheap pre-check before touching host RAM/NVMe: returns `true` iff `key` is neither
     /// resident nor already in flight, an async staging slot is available (when async enabled),
     /// AND either a free VRAM slot exists OR `seen_hits >= 2` is strictly hotter than at least
@@ -995,6 +1044,11 @@ pub struct MlaGpuRuntime {
     /// Smooth non-blocking background MoE warming telemetry.
     bg_warm_admitted: AtomicU64,
     bg_warm_deferred: AtomicU64,
+    /// Peak MoE slot count and representative slice size for lazy post-idle VRAM regrow.
+    peak_moe_entries: usize,
+    sample_moe_slice_bytes: usize,
+    /// Optional Remote GDDR7 MoE Expert Tier (`VramRemote`) spanning 1..=N `oflo-rpc` worker GPUs.
+    remote_moe_pool: Option<Arc<RemoteMoePool>>,
     /// Host synchronization telemetry per decode token.
     total_decode_host_syncs: AtomicU64,
     total_decode_tokens: AtomicU64,
@@ -1783,6 +1837,13 @@ impl MlaGpuRuntime {
         };
 
         let bg_warm_cancel = Arc::new(AtomicBool::new(false));
+        let peak_moe_entries = gpu_moe_pool.max_entries;
+        let sample_moe_slice_bytes = gpu_moe_pool
+            .free_slots
+            .first()
+            .map(|b| b.len())
+            .or_else(|| gpu_moe_pool.entries.values().next().map(|w| w.buf.len()))
+            .unwrap_or(0);
         let cpu_scratch = CpuTypedScratch::new(contract, max_seq_len);
         let mut runtime = Self {
             ctx,
@@ -1819,6 +1880,9 @@ impl MlaGpuRuntime {
             bg_warm_thread: None,
             bg_warm_admitted: AtomicU64::new(0),
             bg_warm_deferred: AtomicU64::new(0),
+            peak_moe_entries,
+            sample_moe_slice_bytes,
+            remote_moe_pool: None,
             total_decode_host_syncs: AtomicU64::new(0),
             total_decode_tokens: AtomicU64::new(0),
             last_decode_host_syncs: AtomicU64::new(0),
@@ -1959,6 +2023,66 @@ impl MlaGpuRuntime {
         if disconnected {
             self.bg_warm_rx = None;
         }
+    }
+
+    /// Elastic VRAM reclamation for external background-app pressure or idle scale-down.
+    /// Returns the total GDDR7 VRAM bytes released back to CUDA/Windows.
+    pub fn reclaim_vram_bytes(&mut self, target_release_bytes: u64, idle_mode: bool) -> u64 {
+        if idle_mode {
+            self.bg_warm_cancel.store(true, Ordering::Release);
+            self.cpu_states.clear();
+        }
+        let min_keep = if idle_mode {
+            (self.peak_moe_entries / 8).clamp(32, 2048)
+        } else {
+            64
+        };
+        let mut freed = self
+            .gpu_moe_pool
+            .shrink_vram_bytes(target_release_bytes, min_keep);
+        if freed < target_release_bytes {
+            freed = freed.saturating_add(
+                self.shared_moe_pool
+                    .shrink_vram_bytes(target_release_bytes - freed, min_keep),
+            );
+        }
+        freed
+    }
+
+    /// Lazily regrows MoE VRAM free slots after an idle scale-down when a new prompt arrives
+    /// and the GPU has ample live headroom (time-bounded to `<= 35 ms` per prompt so TTFT stays
+    /// snappy while quickly restoring full active MoE cache capacity within 1–2 turns).
+    pub fn maybe_regrow_vram_after_idle<R>(&mut self, mut try_reserve_vram: R) -> usize
+    where
+        R: FnMut(u64) -> bool,
+    {
+        if self.sample_moe_slice_bytes == 0 || self.gpu_moe_pool.max_entries >= self.peak_moe_entries {
+            return 0;
+        }
+        let t0 = std::time::Instant::now();
+        let mut added = 0usize;
+        let step_cap = 8192usize;
+        while added < step_cap
+            && self.gpu_moe_pool.entries.len() + self.gpu_moe_pool.free_slots.len()
+                < self.peak_moe_entries
+            && try_reserve_vram(self.sample_moe_slice_bytes as u64)
+        {
+            match CudaDeviceBuffer::alloc(Arc::clone(&self.ctx), self.sample_moe_slice_bytes) {
+                Ok(buf) => {
+                    self.gpu_moe_pool.free_slots.push(buf);
+                    added += 1;
+                }
+                Err(_) => break,
+            }
+            if (added & 63) == 0 && t0.elapsed() >= std::time::Duration::from_millis(35) {
+                break;
+            }
+        }
+        if added > 0 {
+            self.gpu_moe_pool.max_entries =
+                self.gpu_moe_pool.entries.len() + self.gpu_moe_pool.free_slots.len();
+        }
+        added
     }
 
     /// Total background-warmed MoE slices admitted into GDDR7 VRAM.
@@ -2145,10 +2269,20 @@ impl MlaGpuRuntime {
             .moe_slot_cap
             .saturating_sub(if shared_can_gpu { 1 } else { 0 });
 
-        // 1. Partition routed experts into `(gpu_resident, cpu_ddr5_or_cold)`.
+        // 1. Partition routed experts into `(local_gpu_resident, remote_gpu_resident, cpu_ddr5_or_cold)`.
+        let remote_pool = self.remote_moe_pool.clone();
+        if let Some(ref pool) = remote_pool {
+            pool.mark_forward_active();
+            if let Some(tel) = telemetry {
+                tel.remote_moe_uploads_total
+                    .store(pool.remote_uploads_total(), Ordering::Relaxed);
+            }
+        }
+        let layer_idx_u16 = layer.layer_idx as u16;
         let mut routed_placements: Vec<OverlapSlotPlacement> =
             Vec::with_capacity(routed_sorted.len());
         let mut gpu_routed: Vec<(usize, f32, usize)> = Vec::with_capacity(routed_sorted.len());
+        let mut remote_batches: Vec<RemoteMoeBatchExec> = Vec::new();
         let mut cpu_routed: Vec<(usize, f32, usize)> = Vec::with_capacity(routed_sorted.len());
         let mut promote_candidates: Vec<(TensorId, usize, usize, u32)> = Vec::new();
         let mut next_gpu_slot = 0usize;
@@ -2233,33 +2367,58 @@ impl MlaGpuRuntime {
             } else {
                 let slot = next_cpu_slot;
                 next_cpu_slot += 1;
-                if let ExpertStorageBinding::Packed3D {
-                    gate_exps,
-                    up_exps,
-                    down_exps,
-                } = experts
+                let remote_peer = if !is_llama4_input_scale
+                    && matches!(experts, ExpertStorageBinding::Packed3D { .. })
                 {
-                    if self.gpu_moe_pool.max_entries > 0 {
-                        for (tid, exp_rows) in [(*gate_exps, ed), (*up_exps, ed), (*down_exps, d_emb)]
-                        {
-                            let key = (tid, eid);
-                            if let Some(gw) = self.gpu_moe_pool.entries.get_mut(&key) {
-                                gw.hits = gw.hits.saturating_add(1);
-                                if let Some(tel) = telemetry {
-                                    tel.moe_cache_hits_total.fetch_add(1, Ordering::Relaxed);
+                    remote_pool
+                        .as_ref()
+                        .and_then(|p| p.lookup_eligible_peer(layer_idx_u16, eid as u16))
+                } else {
+                    None
+                };
+
+                if let Some(peer_idx) = remote_peer {
+                    routed_placements.push(OverlapSlotPlacement::Cpu { slot });
+                    if let Some(batch) =
+                        remote_batches.iter_mut().find(|b| b.peer_idx == peer_idx)
+                    {
+                        batch.experts.push((eid as u16, out_scale, slot));
+                    } else {
+                        remote_batches.push(RemoteMoeBatchExec {
+                            peer_idx,
+                            experts: vec![(eid as u16, out_scale, slot)],
+                        });
+                    }
+                } else {
+                    if let ExpertStorageBinding::Packed3D {
+                        gate_exps,
+                        up_exps,
+                        down_exps,
+                    } = experts
+                    {
+                        if self.gpu_moe_pool.max_entries > 0 {
+                            for (tid, exp_rows) in
+                                [(*gate_exps, ed), (*up_exps, ed), (*down_exps, d_emb)]
+                            {
+                                let key = (tid, eid);
+                                if let Some(gw) = self.gpu_moe_pool.entries.get_mut(&key) {
+                                    gw.hits = gw.hits.saturating_add(1);
+                                    if let Some(tel) = telemetry {
+                                        tel.moe_cache_hits_total.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                } else {
+                                    let seen = self.gpu_moe_pool.record_access(key);
+                                    if let Some(tel) = telemetry {
+                                        tel.moe_cache_misses_total.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    promote_candidates.push((tid, eid, exp_rows, seen));
                                 }
-                            } else {
-                                let seen = self.gpu_moe_pool.record_access(key);
-                                if let Some(tel) = telemetry {
-                                    tel.moe_cache_misses_total.fetch_add(1, Ordering::Relaxed);
-                                }
-                                promote_candidates.push((tid, eid, exp_rows, seen));
                             }
                         }
                     }
+                    routed_placements.push(OverlapSlotPlacement::Cpu { slot });
+                    cpu_routed.push((eid, w, slot));
                 }
-                routed_placements.push(OverlapSlotPlacement::Cpu { slot });
-                cpu_routed.push((eid, w, slot));
             }
         }
 
@@ -2406,157 +2565,472 @@ impl MlaGpuRuntime {
             }
         }
 
-        // 3. CONCURRENTLY EXECUTE ALL CPU-DDR5 / COLD EXPERTS ON HOST CPU WHILE GPU RUNS!
+        // 3. CONCURRENTLY EXECUTE REMOTE GDDR7 MoE EXPERTS + LOCAL CPU EXPERTS WHILE LOCAL GPU RUNS!
         if total_cpu_slots > 0 {
-            if let ExpertStorageBinding::Packed3D {
-                gate_exps,
-                up_exps,
-                down_exps,
-            } = experts
-            {
-                if !cpu_routed.is_empty() {
-                    let mut eids = [0usize; 32];
-                    let n = cpu_routed.len().min(eids.len());
-                    for (i, &(eid, _, _)) in cpu_routed.iter().take(n).enumerate() {
-                        eids[i] = eid;
-                    }
-                    weights.prefetch_moe_slices(*gate_exps, *up_exps, *down_exps, &eids[..n]);
-                }
-            }
-
             let needed_cpu_f32 = total_cpu_slots * d_emb;
             if self.host_moe_cpu_slots.len() < needed_cpu_f32 {
                 self.host_moe_cpu_slots.resize(needed_cpu_f32, 0.0);
             }
 
-            for &(eid, w, cpu_slot) in &cpu_routed {
-                let x_in: &[f32] = if is_llama4_input_scale {
-                    for (dst, &x) in self.cpu_scratch.scaled_in[..d_emb]
-                        .iter_mut()
-                        .zip(&normed_in[..d_emb])
-                    {
-                        *dst = x * w;
-                    }
-                    &self.cpu_scratch.scaled_in[..d_emb]
-                } else {
-                    &normed_in[..d_emb]
-                };
-                let out_scale = if is_llama4_input_scale { 1.0 } else { w };
-                let slot_dst =
-                    &mut self.host_moe_cpu_slots[cpu_slot * d_emb..(cpu_slot + 1) * d_emb];
-                slot_dst.fill(0.0);
+            let has_local_cpu_work = !cpu_routed.is_empty()
+                || matches!(shared_placement, Some(OverlapSlotPlacement::Cpu { .. }));
+            let remote_results = if !remote_batches.is_empty() {
+                if let Some(ref pool) = remote_pool {
+                    if !has_local_cpu_work {
+                        pool.exec_batches_inline(
+                            layer_idx_u16,
+                            d_emb as u32,
+                            ed as u32,
+                            act_kind,
+                            *swiglu_clamp_exp,
+                            &normed_in[..d_emb],
+                            &remote_batches,
+                        )
+                    } else {
+                        pool.exec_batches_overlapped(
+                            layer_idx_u16,
+                            d_emb as u32,
+                            ed as u32,
+                            act_kind,
+                            *swiglu_clamp_exp,
+                            &normed_in[..d_emb],
+                            &remote_batches,
+                            || {
+                                if let ExpertStorageBinding::Packed3D {
+                                    gate_exps,
+                                    up_exps,
+                                    down_exps,
+                                } = experts
+                                {
+                                    if !cpu_routed.is_empty() {
+                                        let mut eids = [0usize; 32];
+                                        let n = cpu_routed.len().min(eids.len());
+                                        for (i, &(eid, _, _)) in
+                                            cpu_routed.iter().take(n).enumerate()
+                                        {
+                                            eids[i] = eid;
+                                        }
+                                        weights.prefetch_moe_slices(
+                                            *gate_exps,
+                                            *up_exps,
+                                            *down_exps,
+                                            &eids[..n],
+                                        );
+                                    }
+                                }
 
-                match experts {
-                    ExpertStorageBinding::Packed3D {
-                        gate_exps,
-                        up_exps,
-                        down_exps,
-                    } => {
-                        weights.matvec_3d_slice(
-                            *gate_exps,
-                            eid,
-                            false,
-                            x_in,
-                            &mut self.cpu_scratch.ffn_gate[..ed],
-                        )?;
-                        weights.matvec_3d_slice(
-                            *up_exps,
-                            eid,
-                            false,
-                            x_in,
-                            &mut self.cpu_scratch.ffn_up[..ed],
-                        )?;
-                        for i in 0..ed {
-                            self.cpu_scratch.ffn_gate[i] = apply_ffn_activation_f32(
-                                act_kind,
-                                self.cpu_scratch.ffn_gate[i],
-                                self.cpu_scratch.ffn_up[i],
-                                *swiglu_clamp_exp,
-                            );
+                                let cpu_t0 = std::time::Instant::now();
+                                for &(eid, w, cpu_slot) in &cpu_routed {
+                                    let x_in: &[f32] = if is_llama4_input_scale {
+                                        for (dst, &x) in self.cpu_scratch.scaled_in[..d_emb]
+                                            .iter_mut()
+                                            .zip(&normed_in[..d_emb])
+                                        {
+                                            *dst = x * w;
+                                        }
+                                        &self.cpu_scratch.scaled_in[..d_emb]
+                                    } else {
+                                        &normed_in[..d_emb]
+                                    };
+                                    let out_scale = if is_llama4_input_scale { 1.0 } else { w };
+                                    let slot_dst = &mut self.host_moe_cpu_slots
+                                        [cpu_slot * d_emb..(cpu_slot + 1) * d_emb];
+                                    slot_dst.fill(0.0);
+
+                                    match experts {
+                                        ExpertStorageBinding::Packed3D {
+                                            gate_exps,
+                                            up_exps,
+                                            down_exps,
+                                        } => {
+                                            weights.matvec_3d_slice(
+                                                *gate_exps,
+                                                eid,
+                                                false,
+                                                x_in,
+                                                &mut self.cpu_scratch.ffn_gate[..ed],
+                                            )?;
+                                            weights.matvec_3d_slice(
+                                                *up_exps,
+                                                eid,
+                                                false,
+                                                x_in,
+                                                &mut self.cpu_scratch.ffn_up[..ed],
+                                            )?;
+                                            for i in 0..ed {
+                                                self.cpu_scratch.ffn_gate[i] =
+                                                    apply_ffn_activation_f32(
+                                                        act_kind,
+                                                        self.cpu_scratch.ffn_gate[i],
+                                                        self.cpu_scratch.ffn_up[i],
+                                                        *swiglu_clamp_exp,
+                                                    );
+                                            }
+                                            weights.matvec_3d_slice(
+                                                *down_exps,
+                                                eid,
+                                                false,
+                                                &self.cpu_scratch.ffn_gate[..ed],
+                                                slot_dst,
+                                            )?;
+                                            if out_scale != 1.0 {
+                                                for v in slot_dst.iter_mut() {
+                                                    *v *= out_scale;
+                                                }
+                                            }
+                                        }
+                                        ExpertStorageBinding::UnfusedPerExpert {
+                                            gate_exps,
+                                            up_exps,
+                                            down_exps,
+                                        } => {
+                                            weights.matvec_2d(
+                                                gate_exps[eid],
+                                                x_in,
+                                                &mut self.cpu_scratch.ffn_gate[..ed],
+                                            )?;
+                                            weights.matvec_2d(
+                                                up_exps[eid],
+                                                x_in,
+                                                &mut self.cpu_scratch.ffn_up[..ed],
+                                            )?;
+                                            for i in 0..ed {
+                                                self.cpu_scratch.ffn_gate[i] =
+                                                    apply_ffn_activation_f32(
+                                                        act_kind,
+                                                        self.cpu_scratch.ffn_gate[i],
+                                                        self.cpu_scratch.ffn_up[i],
+                                                        *swiglu_clamp_exp,
+                                                    );
+                                            }
+                                            weights.matvec_2d(
+                                                down_exps[eid],
+                                                &self.cpu_scratch.ffn_gate[..ed],
+                                                slot_dst,
+                                            )?;
+                                            if out_scale != 1.0 {
+                                                for v in slot_dst.iter_mut() {
+                                                    *v *= out_scale;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if !cpu_routed.is_empty() {
+                                    pool.record_local_miss_us(
+                                        cpu_t0.elapsed().as_micros() as u64,
+                                        cpu_routed.len(),
+                                    );
+                                }
+
+                                if let (
+                                    Some(sh),
+                                    Some(OverlapSlotPlacement::Cpu { slot: cpu_slot }),
+                                ) = (shared, shared_placement)
+                                {
+                                    let sdim = sh.shared_dim;
+                                    let slot_dst = &mut self.host_moe_cpu_slots
+                                        [cpu_slot * d_emb..(cpu_slot + 1) * d_emb];
+                                    slot_dst.fill(0.0);
+                                    weights.matvec_2d(
+                                        sh.gate,
+                                        &normed_in[..d_emb],
+                                        &mut self.cpu_scratch.ffn_gate[..sdim],
+                                    )?;
+                                    weights.matvec_2d(
+                                        sh.up,
+                                        &normed_in[..d_emb],
+                                        &mut self.cpu_scratch.ffn_up[..sdim],
+                                    )?;
+                                    for i in 0..sdim {
+                                        self.cpu_scratch.ffn_gate[i] = apply_ffn_activation_f32(
+                                            act_kind,
+                                            self.cpu_scratch.ffn_gate[i],
+                                            self.cpu_scratch.ffn_up[i],
+                                            *swiglu_clamp_shexp,
+                                        );
+                                    }
+                                    weights.matvec_2d(
+                                        sh.down,
+                                        &self.cpu_scratch.ffn_gate[..sdim],
+                                        slot_dst,
+                                    )?;
+                                    if shared_scale != 1.0 {
+                                        for v in slot_dst.iter_mut() {
+                                            *v *= shared_scale;
+                                        }
+                                    }
+                                }
+                                Ok(())
+                            },
+                        )?
+                    }
+                } else {
+                    Vec::new()
+                }
+            } else {
+                if let ExpertStorageBinding::Packed3D {
+                    gate_exps,
+                    up_exps,
+                    down_exps,
+                } = experts
+                {
+                    if !cpu_routed.is_empty() {
+                        let mut eids = [0usize; 32];
+                        let n = cpu_routed.len().min(eids.len());
+                        for (i, &(eid, _, _)) in cpu_routed.iter().take(n).enumerate() {
+                            eids[i] = eid;
                         }
-                        weights.matvec_3d_slice(
-                            *down_exps,
-                            eid,
-                            false,
-                            &self.cpu_scratch.ffn_gate[..ed],
-                            slot_dst,
-                        )?;
-                        if out_scale != 1.0 {
-                            for v in slot_dst.iter_mut() {
-                                *v *= out_scale;
+                        weights.prefetch_moe_slices(*gate_exps, *up_exps, *down_exps, &eids[..n]);
+                    }
+                }
+
+                let cpu_t0 = std::time::Instant::now();
+                for &(eid, w, cpu_slot) in &cpu_routed {
+                    let x_in: &[f32] = if is_llama4_input_scale {
+                        for (dst, &x) in self.cpu_scratch.scaled_in[..d_emb]
+                            .iter_mut()
+                            .zip(&normed_in[..d_emb])
+                        {
+                            *dst = x * w;
+                        }
+                        &self.cpu_scratch.scaled_in[..d_emb]
+                    } else {
+                        &normed_in[..d_emb]
+                    };
+                    let out_scale = if is_llama4_input_scale { 1.0 } else { w };
+                    let slot_dst =
+                        &mut self.host_moe_cpu_slots[cpu_slot * d_emb..(cpu_slot + 1) * d_emb];
+                    slot_dst.fill(0.0);
+
+                    match experts {
+                        ExpertStorageBinding::Packed3D {
+                            gate_exps,
+                            up_exps,
+                            down_exps,
+                        } => {
+                            weights.matvec_3d_slice(
+                                *gate_exps,
+                                eid,
+                                false,
+                                x_in,
+                                &mut self.cpu_scratch.ffn_gate[..ed],
+                            )?;
+                            weights.matvec_3d_slice(
+                                *up_exps,
+                                eid,
+                                false,
+                                x_in,
+                                &mut self.cpu_scratch.ffn_up[..ed],
+                            )?;
+                            for i in 0..ed {
+                                self.cpu_scratch.ffn_gate[i] = apply_ffn_activation_f32(
+                                    act_kind,
+                                    self.cpu_scratch.ffn_gate[i],
+                                    self.cpu_scratch.ffn_up[i],
+                                    *swiglu_clamp_exp,
+                                );
+                            }
+                            weights.matvec_3d_slice(
+                                *down_exps,
+                                eid,
+                                false,
+                                &self.cpu_scratch.ffn_gate[..ed],
+                                slot_dst,
+                            )?;
+                            if out_scale != 1.0 {
+                                for v in slot_dst.iter_mut() {
+                                    *v *= out_scale;
+                                }
+                            }
+                        }
+                        ExpertStorageBinding::UnfusedPerExpert {
+                            gate_exps,
+                            up_exps,
+                            down_exps,
+                        } => {
+                            weights.matvec_2d(
+                                gate_exps[eid],
+                                x_in,
+                                &mut self.cpu_scratch.ffn_gate[..ed],
+                            )?;
+                            weights.matvec_2d(
+                                up_exps[eid],
+                                x_in,
+                                &mut self.cpu_scratch.ffn_up[..ed],
+                            )?;
+                            for i in 0..ed {
+                                self.cpu_scratch.ffn_gate[i] = apply_ffn_activation_f32(
+                                    act_kind,
+                                    self.cpu_scratch.ffn_gate[i],
+                                    self.cpu_scratch.ffn_up[i],
+                                    *swiglu_clamp_exp,
+                                );
+                            }
+                            weights.matvec_2d(
+                                down_exps[eid],
+                                &self.cpu_scratch.ffn_gate[..ed],
+                                slot_dst,
+                            )?;
+                            if out_scale != 1.0 {
+                                for v in slot_dst.iter_mut() {
+                                    *v *= out_scale;
+                                }
                             }
                         }
                     }
-                    ExpertStorageBinding::UnfusedPerExpert {
+                }
+                if let Some(ref pool) = remote_pool {
+                    if !cpu_routed.is_empty() {
+                        pool.record_local_miss_us(
+                            cpu_t0.elapsed().as_micros() as u64,
+                            cpu_routed.len(),
+                        );
+                    }
+                }
+
+                if let (Some(sh), Some(OverlapSlotPlacement::Cpu { slot: cpu_slot })) =
+                    (shared, shared_placement)
+                {
+                    let sdim = sh.shared_dim;
+                    let slot_dst =
+                        &mut self.host_moe_cpu_slots[cpu_slot * d_emb..(cpu_slot + 1) * d_emb];
+                    slot_dst.fill(0.0);
+                    weights.matvec_2d(
+                        sh.gate,
+                        &normed_in[..d_emb],
+                        &mut self.cpu_scratch.ffn_gate[..sdim],
+                    )?;
+                    weights.matvec_2d(
+                        sh.up,
+                        &normed_in[..d_emb],
+                        &mut self.cpu_scratch.ffn_up[..sdim],
+                    )?;
+                    for i in 0..sdim {
+                        self.cpu_scratch.ffn_gate[i] = apply_ffn_activation_f32(
+                            act_kind,
+                            self.cpu_scratch.ffn_gate[i],
+                            self.cpu_scratch.ffn_up[i],
+                            *swiglu_clamp_shexp,
+                        );
+                    }
+                    weights.matvec_2d(
+                        sh.down,
+                        &self.cpu_scratch.ffn_gate[..sdim],
+                        slot_dst,
+                    )?;
+                    if shared_scale != 1.0 {
+                        for v in slot_dst.iter_mut() {
+                            *v *= shared_scale;
+                        }
+                    }
+                }
+                Vec::new()
+            };
+
+            // Unpack remote GPU outputs into their canonical `host_moe_cpu_slots`; any evicted
+            // or failed expert seamlessly falls back to local CPU (100% bit-exact, zero errors).
+            if !remote_batches.is_empty() {
+                let mut remote_fallback: Vec<(usize, f32, usize)> = Vec::new();
+                for (batch_idx, batch) in remote_batches.iter().enumerate() {
+                    let res = remote_results.get(batch_idx);
+                    let mask = res.map(|r| r.executed_mask).unwrap_or(0);
+                    let outputs = res.map(|r| r.outputs.as_slice()).unwrap_or(&[]);
+                    let mut out_cursor = 0usize;
+                    for (bit, &(eid_u16, out_scale, cpu_slot)) in batch.experts.iter().enumerate() {
+                        if (mask & (1u64 << bit)) != 0
+                            && (out_cursor + 1) * d_emb <= outputs.len()
+                        {
+                            self.host_moe_cpu_slots[cpu_slot * d_emb..(cpu_slot + 1) * d_emb]
+                                .copy_from_slice(
+                                    &outputs[out_cursor * d_emb..(out_cursor + 1) * d_emb],
+                                );
+                            out_cursor += 1;
+                            if let Some(tel) = telemetry {
+                                tel.moe_cache_hits_total.fetch_add(3, Ordering::Relaxed);
+                                tel.remote_moe_hits_total.fetch_add(1, Ordering::Relaxed);
+                                if let Some(ref p) = remote_pool {
+                                    tel.remote_moe_uploads_total
+                                        .store(p.remote_uploads_total(), Ordering::Relaxed);
+                                }
+                            }
+                        } else {
+                            remote_fallback.push((eid_u16 as usize, out_scale, cpu_slot));
+                        }
+                    }
+                }
+                if !remote_fallback.is_empty() {
+                    if let ExpertStorageBinding::Packed3D {
                         gate_exps,
                         up_exps,
                         down_exps,
-                    } => {
-                        weights.matvec_2d(
-                            gate_exps[eid],
-                            x_in,
-                            &mut self.cpu_scratch.ffn_gate[..ed],
-                        )?;
-                        weights.matvec_2d(
-                            up_exps[eid],
-                            x_in,
-                            &mut self.cpu_scratch.ffn_up[..ed],
-                        )?;
-                        for i in 0..ed {
-                            self.cpu_scratch.ffn_gate[i] = apply_ffn_activation_f32(
-                                act_kind,
-                                self.cpu_scratch.ffn_gate[i],
-                                self.cpu_scratch.ffn_up[i],
-                                *swiglu_clamp_exp,
-                            );
-                        }
-                        weights.matvec_2d(
-                            down_exps[eid],
-                            &self.cpu_scratch.ffn_gate[..ed],
-                            slot_dst,
-                        )?;
-                        if out_scale != 1.0 {
-                            for v in slot_dst.iter_mut() {
-                                *v *= out_scale;
+                    } = experts
+                    {
+                        for (eid, out_scale, cpu_slot) in remote_fallback {
+                            let slot_dst = &mut self.host_moe_cpu_slots
+                                [cpu_slot * d_emb..(cpu_slot + 1) * d_emb];
+                            slot_dst.fill(0.0);
+                            weights.matvec_3d_slice(
+                                *gate_exps,
+                                eid,
+                                false,
+                                &normed_in[..d_emb],
+                                &mut self.cpu_scratch.ffn_gate[..ed],
+                            )?;
+                            weights.matvec_3d_slice(
+                                *up_exps,
+                                eid,
+                                false,
+                                &normed_in[..d_emb],
+                                &mut self.cpu_scratch.ffn_up[..ed],
+                            )?;
+                            for i in 0..ed {
+                                self.cpu_scratch.ffn_gate[i] = apply_ffn_activation_f32(
+                                    act_kind,
+                                    self.cpu_scratch.ffn_gate[i],
+                                    self.cpu_scratch.ffn_up[i],
+                                    *swiglu_clamp_exp,
+                                );
+                            }
+                            weights.matvec_3d_slice(
+                                *down_exps,
+                                eid,
+                                false,
+                                &self.cpu_scratch.ffn_gate[..ed],
+                                slot_dst,
+                            )?;
+                            if out_scale != 1.0 {
+                                for v in slot_dst.iter_mut() {
+                                    *v *= out_scale;
+                                }
                             }
                         }
                     }
                 }
             }
+        }
 
-            if let (Some(sh), Some(OverlapSlotPlacement::Cpu { slot: cpu_slot })) =
-                (shared, shared_placement)
-            {
-                let sdim = sh.shared_dim;
-                let slot_dst =
-                    &mut self.host_moe_cpu_slots[cpu_slot * d_emb..(cpu_slot + 1) * d_emb];
-                slot_dst.fill(0.0);
-                weights.matvec_2d(
-                    sh.gate,
-                    &normed_in[..d_emb],
-                    &mut self.cpu_scratch.ffn_gate[..sdim],
-                )?;
-                weights.matvec_2d(
-                    sh.up,
-                    &normed_in[..d_emb],
-                    &mut self.cpu_scratch.ffn_up[..sdim],
-                )?;
-                for i in 0..sdim {
-                    self.cpu_scratch.ffn_gate[i] = apply_ffn_activation_f32(
-                        act_kind,
-                        self.cpu_scratch.ffn_gate[i],
-                        self.cpu_scratch.ffn_up[i],
-                        *swiglu_clamp_shexp,
-                    );
-                }
-                weights.matvec_2d(
-                    sh.down,
-                    &self.cpu_scratch.ffn_gate[..sdim],
-                    slot_dst,
-                )?;
-                if shared_scale != 1.0 {
-                    for v in slot_dst.iter_mut() {
-                        *v *= shared_scale;
+        // Zero-copy, zero-I/O hot miss enqueue for Remote GDDR7 MoE Expert Tier (~40 bytes/ref).
+        // Actual weight loading and TCP upload run on the background thread during quiet LAN
+        // windows (>200 ms idle) so StoreExpert NEVER head-of-line blocks live ExecMoeExperts!
+        if let Some(ref pool) = remote_pool {
+            if !is_llama4_input_scale && !cpu_routed.is_empty() && pool.has_upload_capacity() {
+                if let ExpertStorageBinding::Packed3D {
+                    gate_exps,
+                    up_exps,
+                    down_exps,
+                } = experts
+                {
+                    for &(eid, _, _) in &cpu_routed {
+                        pool.try_enqueue_ref(RemoteExpertUploadRef {
+                            layer_idx: layer_idx_u16,
+                            expert_id: eid as u16,
+                            gate_tid: *gate_exps,
+                            up_tid: *up_exps,
+                            down_tid: *down_exps,
+                            d_emb: d_emb as u32,
+                            ed: ed as u32,
+                        });
                     }
                 }
             }
@@ -2702,6 +3176,19 @@ impl MlaGpuRuntime {
 
     pub fn gpu_mla_layer_count(&self) -> usize {
         self.gpu_mla_layer_count
+    }
+
+    /// Attaches a Remote GDDR7 MoE Expert Tier (`oflo-rpc`) pool for overflow routed experts.
+    pub fn attach_remote_moe_pool(&mut self, pool: Arc<RemoteMoePool>) {
+        self.remote_moe_pool = Some(pool);
+    }
+
+    /// Returns the approximate number of MoE experts per layer that fit in local primary GPU VRAM,
+    /// used to offset remote worker pre-warming so cluster GPUs hold disjoint expert sets.
+    pub fn local_moe_experts_per_layer(&self) -> usize {
+        let total_triples = self.gpu_moe_pool.max_entries / 3;
+        let n_layers = self.mla_layers.len().max(1);
+        (total_triples / n_layers).max(8)
     }
 
     pub fn rollback_seq(&mut self, contract: &ValidatedModelContract, seq_id: u32, new_kv_len: usize) {
@@ -2961,9 +3448,7 @@ impl MlaGpuRuntime {
         let vocab = contract.vocab_size;
         // Short interactive prompts (`n_tok <= 32`) with chained GPU buffers run through our
         // mega-fused `forward_token` path (~3 WDDM syncs/layer + pinned DMA + overlapped GPU/CPU
-        // MoE) instead of unchained `Dsv41GpuWeightReader` (~35 syncs/layer -> 12x fewer WDDM
-        // stalls and 3-5x lower TTFT!). Longer prompts (`n_tok > 32`) use layer-major grouped MoE
-        // batching to amortize cold NVMe expert loads across the full prompt batch.
+        // MoE) instead of unchained `Dsv41GpuWeightReader` (~35 syncs/layer).
         if n_tok == 1
             || contract.dsv41_hc_mult.is_none()
             || (n_tok <= 32 && self.dsv41_gpu_bufs.is_some())

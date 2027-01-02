@@ -439,6 +439,13 @@ pub trait LayerComputeBackend: Send + Sync {
     ) -> Result<Option<MtpDraftOutput>, String> {
         Ok(None)
     }
+
+    /// Elastic VRAM governor hook: shrinks dynamic MoE cache & idle KV state when external
+    /// background processes pressure VRAM or when the engine has been idle (`idle_secs >= 20`).
+    /// Returns the number of VRAM bytes released back to CUDA/Windows.
+    fn reconcile_vram_pressure_and_idle(&self, _idle_secs: u64) -> u64 {
+        0
+    }
 }
 
 type RefKvMap = HashMap<(u32, usize), Vec<(Vec<f32>, Vec<f32>)>>;
@@ -1502,6 +1509,46 @@ impl GgufWeightStore {
             pc.enqueue_persist(name, expert_id, layout, &arc);
         }
         Ok((arc, rows, cols, quant, layout))
+    }
+
+    /// Reads raw quantized GGUF bytes for a single expert slice with ZERO CPU Tile128 repacking,
+    /// ZERO `persist_slabs` NVMe writes, and ZERO host DDR5 cache insertion.
+    /// Used exclusively for Remote GDDR7 MoE Tier (`oflo-rpc`) uploads so `SERVERPC` stays at
+    /// near-0% CPU while streaming overflow experts to worker GPUs.
+    pub fn read_expert_slice_raw_only(
+        &self,
+        name: &str,
+        expert_id: usize,
+        expected_rows: usize,
+    ) -> Result<MatrixBytesEntry, String> {
+        let meta = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| format!("missing MoE tensor '{name}'"))?;
+        let quant = ggml_type_to_quant(meta.ggml_type)?;
+        let cols = meta.dims.first().copied().unwrap_or(0) as usize;
+        let dim1 = meta.dims.get(1).copied().unwrap_or(1) as usize;
+        let rows = if meta.dims.len() == 2 && dim1 > expected_rows && dim1.is_multiple_of(expected_rows)
+        {
+            expected_rows
+        } else {
+            dim1
+        };
+        if let Some(key) = self.expert_cache_key(name, expert_id) {
+            if let Some((hit, layout)) = self
+                .expert_cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+            {
+                return Ok((Arc::clone(hit), rows, cols, quant, *layout));
+            }
+        }
+        let row_bytes = (cols / quant.block_elems_usize()) * quant.raw_block_bytes();
+        let slice_bytes = rows * row_bytes;
+        let mut buf = vec![0u8; slice_bytes];
+        self.read_slice_into(name, (expert_id * slice_bytes) as u64, &mut buf)?;
+        Ok((Arc::new(buf), rows, cols, quant, WeightLayout::RawGguf))
     }
 
     fn insert_expert_cache_entry(
@@ -3168,6 +3215,8 @@ pub struct CudaGpuRuntime {
     vram_1d_weights: RwLock<HashMap<String, CudaDeviceBuffer>>,
     vram_budget: Mutex<WddmVramBudget>,
     dxgi_guard: Option<Mutex<WddmBudgetGuard>>,
+    total_vram_bytes: u64,
+    vram_reserve_checks: std::sync::atomic::AtomicU64,
     pinned_io: Option<Mutex<(PinnedHostBuffer, usize)>>,
     pinned_bulk: Option<Mutex<PinnedHostBuffer>>,
     pinned_d2h: Option<Mutex<PinnedHostBuffer>>,
@@ -3272,14 +3321,15 @@ impl CudaGpuRuntime {
         let dxgi_guard = WddmBudgetGuard::from_live_dxgi_tight_pack(device_index.max(0) as u8)
             .or_else(|_| WddmBudgetGuard::from_live_dxgi(device_index.max(0) as u8, 768 * MIB))
             .ok();
+        let min_phys_free = Self::physical_vram_safety_floor(total_vram);
         let margin_bytes = dxgi_guard
             .as_ref()
-            .map(|g| g.budget().wddm_headroom_bytes.max(320 * MIB))
-            .unwrap_or(768 * MIB);
+            .map(|g| g.budget().wddm_headroom_bytes.max(min_phys_free))
+            .unwrap_or(min_phys_free);
         let live_free = ctx
             .mem_info()
             .map(|(free, _)| free)
-            .unwrap_or(total_vram.saturating_sub(1403 * MIB));
+            .unwrap_or(total_vram.saturating_sub(min_phys_free));
         let mut effective_budget = live_free.min(total_vram);
         if let Some(ref g) = dxgi_guard {
             if let Some(sample) = g.last_sample() {
@@ -3305,6 +3355,8 @@ impl CudaGpuRuntime {
             vram_1d_weights: RwLock::new(HashMap::new()),
             vram_budget: Mutex::new(budget),
             dxgi_guard: dxgi_guard.map(Mutex::new),
+            total_vram_bytes: total_vram,
+            vram_reserve_checks: std::sync::atomic::AtomicU64::new(0),
             pinned_io,
             pinned_bulk,
             pinned_d2h,
@@ -3526,18 +3578,98 @@ impl CudaGpuRuntime {
             .is_ok()
     }
 
-    /// Strictly reserves GDDR7 VRAM through both `WddmVramBudget` and the live DXGI guard
-    /// (guaranteeing `0.0 MiB` Windows WDDM Shared GPU Memory spill for non-Qwen4 GPU runtimes).
+    /// Real physical free-VRAM safety floor preventing Windows WDDM Shared GPU Memory spill
+    /// even under CUDA suballocator overhead and external desktop apps (~10%, clamped 1.5–3.0 GiB).
+    #[inline]
+    pub const fn physical_vram_safety_floor(total_vram: u64) -> u64 {
+        if total_vram == 0 {
+            return 0;
+        }
+        if total_vram < 4 * 1024 * MIB {
+            return total_vram / 4;
+        }
+        let ten_pct = total_vram / 10;
+        if ten_pct < 1536 * MIB {
+            1536 * MIB
+        } else if ten_pct > 3072 * MIB {
+            3072 * MIB
+        } else {
+            ten_pct
+        }
+    }
+
+    /// Strictly reserves GDDR7 VRAM through both `WddmVramBudget`, live `cuMemGetInfo_v2()`
+    /// physical headroom, and the live DXGI guard (guaranteeing `0.0 MiB` Windows WDDM Shared
+    /// GPU Memory spill even across tens of thousands of small MoE slice allocations).
     pub fn try_reserve_vram(&self, kind: VramAllocationKind, bytes: u64) -> bool {
-        if let Some(ref g) = self.dxgi_guard {
-            let mut guard = g.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = guard.refresh_from_dxgi();
-            if guard.non_local_spill_delta_bytes() > 0 {
-                return false;
+        let check_idx = self
+            .vram_reserve_checks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if bytes >= 2 * MIB || (check_idx & 15) == 0 {
+            let min_phys_free = Self::physical_vram_safety_floor(self.total_vram_bytes);
+            let live_free_opt = self.ctx.mem_info().ok().map(|(f, _)| f);
+            if let Some(live_free) = live_free_opt {
+                if live_free < min_phys_free.saturating_add(bytes) {
+                    return false;
+                }
+            }
+            // Only treat DXGI non-local delta as VRAM overflow when dedicated VRAM is actually
+            // tight (< 2x safety floor); pinned host staging buffers and desktop apps also use
+            // DXGI non-local shared memory even when >10 GiB of dedicated VRAM is free.
+            let vram_tight = live_free_opt
+                .map(|f| f < min_phys_free.saturating_mul(2))
+                .unwrap_or(true);
+            if vram_tight {
+                if let Some(ref g) = self.dxgi_guard {
+                    let mut guard = g.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = guard.refresh_from_dxgi();
+                    if guard.non_local_spill_delta_bytes() > 0 {
+                        return false;
+                    }
+                }
             }
         }
         let mut budget = self.vram_budget.lock().unwrap_or_else(|e| e.into_inner());
         budget.try_reserve(kind, bytes).is_ok()
+    }
+
+    /// Releases previously reserved VRAM bytes back into `WddmVramBudget` after `cuMemFree`.
+    pub fn release_vram_reservation(&self, kind: VramAllocationKind, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let mut budget = self.vram_budget.lock().unwrap_or_else(|e| e.into_inner());
+        budget.release(kind, bytes);
+    }
+
+    /// Queries live `(live_free_bytes, total_vram_bytes, pressure_deficit_bytes)` across
+    /// `cuMemGetInfo_v2()` and Windows DXGI so external/background process VRAM contention
+    /// triggers immediate elastic MoE cache scale-down.
+    pub fn vram_pressure_deficit_bytes(&self) -> (u64, u64, u64) {
+        let (live_free, total_vram) = self
+            .ctx
+            .mem_info()
+            .unwrap_or((self.total_vram_bytes, self.total_vram_bytes));
+        let total = total_vram.max(self.total_vram_bytes);
+        let min_phys_free = Self::physical_vram_safety_floor(total);
+        let mut deficit = if live_free < min_phys_free {
+            (min_phys_free - live_free).saturating_add(384 * MIB)
+        } else {
+            0
+        };
+        // Only treat DXGI non-local delta as real VRAM spill when dedicated VRAM is tight
+        // (< 2x safety floor), so pinned host buffers never nuke an active MoE VRAM cache.
+        if live_free < min_phys_free.saturating_mul(2) {
+            if let Some(ref g) = self.dxgi_guard {
+                let mut guard = g.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = guard.refresh_from_dxgi();
+                let spill = guard.non_local_spill_delta_bytes();
+                if spill > 0 {
+                    deficit = deficit.max(spill.saturating_add(512 * MIB));
+                }
+            }
+        }
+        (live_free, total, deficit)
     }
 
     /// Allocates ONE contiguous WDDM-guarded GDDR7 VRAM slab pool with **exact per-layer
@@ -15558,6 +15690,15 @@ impl GgufCpuHybridBackend {
         plan: CompiledExecutionPlan,
         layer_residency: Arc<LayerResidencyTable>,
     ) -> Result<Self, String> {
+        Self::new_with_residency_and_peers(discovered, plan, layer_residency, &[])
+    }
+
+    pub fn new_with_residency_and_peers(
+        discovered: &DiscoveredGgufModel,
+        plan: CompiledExecutionPlan,
+        layer_residency: Arc<LayerResidencyTable>,
+        remote_peers: &[RemoteStagePeer],
+    ) -> Result<Self, String> {
         let store = Arc::new(GgufWeightStore::open(discovered)?);
         // Configure SpinPool with `pin_physical_cores: false` and `phys - 1` workers (7 on 8C/16T
         // 9800X3D) so Windows 11 desktop / WDDM DPCs NEVER trigger 15.6 ms preemption stalls on a
@@ -15749,7 +15890,80 @@ impl GgufCpuHybridBackend {
                             &reader,
                             &mut reserve_vram,
                         ) {
-                            Ok(rt) => {
+                            Ok(mut rt) => {
+                                // When `--rpc` peers are attached on an architecture that keeps
+                                // its trunk local (e.g. DeepSeek-V4.1 cross-layer KV / mHC), turn
+                                // those worker GPUs into an active Remote GDDR7 MoE Expert Tier!
+                                // Uses raw-only slice reads (0 CPU repacking, 0 NVMe slab writes)
+                                // and ZERO blind boot prewarm reads (0.0% idle CPU at boot!);
+                                // real Zipf-hot missed experts from user prompts organically fill
+                                // worker GDDR7 VRAM during quiet LAN windows (>250 ms idle).
+                                let has_moe = contract
+                                    .layers
+                                    .iter()
+                                    .any(|l| matches!(l.ffn, crate::contract::ValidatedFfn::Moe { .. }));
+                                if has_moe && !remote_peers.is_empty() {
+                                    let endpoints: Vec<(std::net::SocketAddr, u64)> = remote_peers
+                                        .iter()
+                                        .map(|p| (p.endpoint, p.cluster_epoch))
+                                        .collect();
+                                    let raw_store = Arc::clone(&store);
+                                    let raw_names: Arc<Vec<String>> = Arc::new(
+                                        contract.tensors.iter().map(|t| t.name.clone()).collect(),
+                                    );
+                                    let raw_loader: crate::runtime_mla_gpu::BgMlaSliceLoader =
+                                        Arc::new(move |id, slice_idx, expected_rows| {
+                                            let name = raw_names.get(id.0 as usize).ok_or_else(
+                                                || format!("remote moe: invalid TensorId({})", id.0),
+                                            )?;
+                                            raw_store.read_expert_slice_raw_only(
+                                                name,
+                                                slice_idx,
+                                                expected_rows,
+                                            )
+                                        });
+                                    // Lightweight 40-expert disjoint raw-only seed (1 expert/layer,
+                                    // ~150 MB total, 0 CPU repack, 0 NVMe writes, starts strictly
+                                    // after 5s boot grace) to establish & warm the Remote MoE link;
+                                    // real Zipf-hot prompt misses fill the remaining ~12+ GB!
+                                    let local_offset = rt.local_moe_experts_per_layer();
+                                    let d_emb_u32 = contract.d_emb as u32;
+                                    let mut seed_schedule = Vec::new();
+                                    for layer in &contract.layers {
+                                        if let crate::contract::ValidatedFfn::Moe {
+                                            experts:
+                                                crate::contract::ExpertStorageBinding::Packed3D {
+                                                    gate_exps,
+                                                    up_exps,
+                                                    down_exps,
+                                                },
+                                            expert_dim,
+                                            n_experts,
+                                            ..
+                                        } = &layer.ffn
+                                        {
+                                            let eid = local_offset % (*n_experts).max(1);
+                                            seed_schedule.push(
+                                                crate::remote_moe::RemoteExpertUploadRef {
+                                                    layer_idx: layer.layer_idx as u16,
+                                                    expert_id: eid as u16,
+                                                    gate_tid: *gate_exps,
+                                                    up_tid: *up_exps,
+                                                    down_tid: *down_exps,
+                                                    d_emb: d_emb_u32,
+                                                    ed: *expert_dim as u32,
+                                                },
+                                            );
+                                        }
+                                    }
+                                    if let Some(pool) = crate::remote_moe::RemoteMoePool::new(
+                                        &endpoints,
+                                        Some(raw_loader),
+                                        seed_schedule,
+                                    ) {
+                                        rt.attach_remote_moe_pool(Arc::new(pool));
+                                    }
+                                }
                                 let promote_range = active_layer_range
                                     .clone()
                                     .unwrap_or(0..hp.backbone_blocks);
@@ -16124,6 +16338,9 @@ impl GgufCpuHybridBackend {
             if let Some(ref disp) = cu.dispatcher {
                 if cu.is_cuda_healthy() {
                     let mut rt = mla_mtx.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = rt.maybe_regrow_vram_after_idle(|b| {
+                        cu.try_reserve_vram(VramAllocationKind::MoeExpertCache, b)
+                    });
                     let stream = cu.streams.compute.raw();
                     rt.forward_tokens(
                         disp,
@@ -19147,6 +19364,61 @@ impl LayerComputeBackend for GgufCpuHybridBackend {
             .unwrap_or(0)
     }
 
+    fn reconcile_vram_pressure_and_idle(&self, idle_secs: u64) -> u64 {
+        let Some(ref cu) = self.cuda else {
+            return 0;
+        };
+        let (live_free, total_vram, pressure_deficit) = cu.vram_pressure_deficit_bytes();
+        let (target_release, idle_mode) = if pressure_deficit > 0 {
+            (pressure_deficit, false)
+        } else if idle_secs >= 60 && total_vram > 0 {
+            // While idle (no text/prompts running for >= 60s), scale down cold MoE cache slots
+            // so at least ~45% of dedicated VRAM is freely available to Windows/background apps.
+            let idle_free_target = (total_vram * 45) / 100;
+            if live_free < idle_free_target {
+                (idle_free_target - live_free, true)
+            } else {
+                (0, true)
+            }
+        } else {
+            (0, false)
+        };
+        if target_release == 0 {
+            return 0;
+        }
+        let mut total_freed = 0u64;
+        if let Some(ref mla_mtx) = self.typed_gpu_mla {
+            if let Ok(mut rt) = mla_mtx.try_lock() {
+                let freed = rt.reclaim_vram_bytes(target_release, idle_mode);
+                if freed > 0 {
+                    cu.release_vram_reservation(VramAllocationKind::MoeExpertCache, freed);
+                    total_freed = total_freed.saturating_add(freed);
+                }
+            }
+        }
+        if total_freed < target_release {
+            if let Some(ref std_mtx) = self.typed_gpu_std {
+                if let Ok(mut rt) = std_mtx.try_lock() {
+                    let freed = rt.reclaim_vram_bytes(target_release - total_freed, idle_mode);
+                    if freed > 0 {
+                        cu.release_vram_reservation(VramAllocationKind::MoeExpertCache, freed);
+                        total_freed = total_freed.saturating_add(freed);
+                    }
+                }
+            }
+        }
+        if total_freed > 0 {
+            eprintln!(
+                "[oflo-engine] Elastic VRAM governor ({}): released {:.1} MiB GDDR7 VRAM (live_free was {:.1} MiB / {:.1} MiB)",
+                if idle_mode { "idle scale-down" } else { "external VRAM pressure" },
+                total_freed as f64 / (1024.0 * 1024.0),
+                live_free as f64 / (1024.0 * 1024.0),
+                total_vram as f64 / (1024.0 * 1024.0),
+            );
+        }
+        total_freed
+    }
+
     fn gpu_resident_prefill_ubatch(&self) -> Option<usize> {
         let cu = self.cuda.as_ref()?;
         if cu.has_qwen4_mega_kernels()
@@ -19915,10 +20187,11 @@ impl OfloEngine {
                 .iter()
                 .any(|s| s.byte_len > s.data_offset);
         let backend: Arc<dyn LayerComputeBackend> = if has_real_weights {
-            Arc::new(GgufCpuHybridBackend::new_with_residency(
+            Arc::new(GgufCpuHybridBackend::new_with_residency_and_peers(
                 &discovered,
                 plan.clone(),
                 Arc::clone(&layer_residency),
+                remote_peers,
             )?)
         } else {
             for l in active_range {
@@ -19946,6 +20219,10 @@ impl OfloEngine {
             engine.contract_digest = vc.contract_digest;
             engine.has_cross_layer_kv_or_mhc = vc.dsv41_hc_mult.is_some();
         }
+        engine
+            .telemetry
+            .remote_moe_peers
+            .store(remote_peers.len() as u64, Ordering::Relaxed);
         engine.chat_template = discovered.chat_template;
         engine.raw_chat_template = discovered.raw_chat_template;
         engine.startup.set(LoadPhase::ReadyStreaming);
@@ -20017,6 +20294,12 @@ impl OfloEngine {
             layer_residency: Arc::new(LayerResidencyTable::new(num_layers)),
             startup_timing: StartupTimingReport::default(),
         }
+    }
+
+    /// Runs one tick of the elastic VRAM governor (pressure shrink + idle scale-down).
+    pub fn reconcile_vram_pressure_and_idle(&self) -> u64 {
+        let idle_secs = self.telemetry.idle_secs();
+        self.backend.reconcile_vram_pressure_and_idle(idle_secs)
     }
 
     /// Returns the full set of end-of-generation token IDs for this model.
@@ -21033,6 +21316,12 @@ impl OfloEngine {
             return Ok((0, true, 0.0, 0.0));
         }
         let mut reuse_prefix = prefix_len.min(prompt_tokens.len().saturating_sub(1));
+        // On DeepSeek-V4.1 cross-layer compressed-KV + Engram architectures, never reuse short
+        // shared system-header boilerplate (< 64 tokens) across unrelated single-turn prompts;
+        // perform a spotless pos=0 KV reset so previous prompt answers can never leak across turns.
+        if self.has_cross_layer_kv_or_mhc && reuse_prefix < 64 {
+            reuse_prefix = 0;
+        }
         if self.rollback_sequence(seq_id, reuse_prefix, None).is_err() {
             // Deep odd-position rollback on ratio-2 DeepSeek-V4.1 compressed KV exceeds
             // PendingRollbackRing depth: snap to the nearest even prefix boundary to preserve

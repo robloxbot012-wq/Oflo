@@ -89,6 +89,8 @@ pub enum OpKind {
     LoadPlan = 5,
     NegotiateCaps = 6,
     Heartbeat = 7,
+    StoreExpert = 8,
+    ExecMoeExperts = 9,
     ResponseOk = 0x8000,
     ResponseErr = 0x8001,
 }
@@ -104,6 +106,8 @@ impl OpKind {
             5 => Ok(Self::LoadPlan),
             6 => Ok(Self::NegotiateCaps),
             7 => Ok(Self::Heartbeat),
+            8 => Ok(Self::StoreExpert),
+            9 => Ok(Self::ExecMoeExperts),
             0x8000 => Ok(Self::ResponseOk),
             0x8001 => Ok(Self::ResponseErr),
             other => Err(ProtocolError::UnknownOpKind(other)),

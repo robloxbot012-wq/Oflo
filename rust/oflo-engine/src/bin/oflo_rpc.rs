@@ -6,20 +6,538 @@
 //! oflo-rpc --host 127.0.0.1 --port 50053 --cache -t 8 -d CUDA0
 //! ```
 
-use oflo_cuda::{ExecutionTrack, OfloGpuCapabilities};
-use oflo_engine::{EngineStageRpcExecutor, HardwareBudgetSpec, OfloEngine};
-use oflo_rpc::{
-    spawn_rpc_server, CheckpointSsmPayload, KvRollbackPayload, LoadPlanRequest, LoadPlanResponse,
-    RpcErrorCode, RpcServerConfig, RpcStageFrameHeader, StageExecutor, OFRP_PROTOCOL_VER,
+use oflo_cuda::{
+    CudaContext, CudaDeviceBuffer, CudaDevicePtr, CudaStream, ExecutionTrack, KernelDispatcher,
+    KernelLibrary, OfloActivationDtype, OfloGemvDesc, OfloGpuCapabilities, OfloQuantFormat,
+    OfloWeightLayout,
 };
+use oflo_engine::{CudaGpuRuntime, EngineStageRpcExecutor, HardwareBudgetSpec, OfloEngine};
+use oflo_rpc::{
+    decode_exec_moe_request, spawn_rpc_server, CheckpointSsmPayload, KvRollbackPayload,
+    LoadPlanRequest, LoadPlanResponse, RpcErrorCode, RpcServerConfig, RpcStageFrameHeader,
+    StageExecutor, StoreExpertMeta, StoreExpertResponse, OFRP_PROTOCOL_VER,
+    STORE_STATUS_BUDGET_FULL, STORE_STATUS_OK, STORE_STATUS_UNSUPPORTED,
+};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const MIB: u64 = 1024 * 1024;
+const REMOTE_MOE_IDLE_SHRINK_SECS: u64 = 180;
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+struct RemoteGpuExpertTriple {
+    gate: CudaDeviceBuffer,
+    up: CudaDeviceBuffer,
+    down: CudaDeviceBuffer,
+    d_emb: u32,
+    ed: u32,
+    gate_quant: OfloQuantFormat,
+    up_quant: OfloQuantFormat,
+    down_quant: OfloQuantFormat,
+    gate_layout: OfloWeightLayout,
+    up_layout: OfloWeightLayout,
+    down_layout: OfloWeightLayout,
+    gate_iq: bool,
+    up_iq: bool,
+    down_iq: bool,
+    bytes: u64,
+    hits: u64,
+    last_touch_seq: u64,
+}
+
+/// GPU-resident Remote GDDR7 MoE Expert Tier (`VramRemote`) backed by native `oflo-cuda`
+/// kernels with hard WDDM physical free-VRAM floor enforcement and elastic idle/pressure shrink.
+struct RemoteGpuMoeStore {
+    ctx: Arc<CudaContext>,
+    dispatcher: KernelDispatcher,
+    stream: CudaStream,
+    device_name: String,
+    mem_limit_bytes: u64,
+    total_vram_bytes: u64,
+    min_phys_free_bytes: u64,
+    vram_used_bytes: u64,
+    touch_seq: u64,
+    experts: HashMap<(u16, u16), RemoteGpuExpertTriple>,
+    d_x: Option<CudaDeviceBuffer>,
+    d_x_cap: usize,
+    d_gate: Option<CudaDeviceBuffer>,
+    d_gate_cap: usize,
+    d_up: Option<CudaDeviceBuffer>,
+    d_up_cap: usize,
+    d_out: Option<CudaDeviceBuffer>,
+    d_out_cap: usize,
+    host_out_scratch: Vec<u8>,
+}
+
+impl RemoteGpuMoeStore {
+    fn try_new(device_hint: &str, mem_limit_mb: u64) -> Result<Self, String> {
+        let lower = device_hint.trim().to_ascii_lowercase();
+        if lower == "cpu" || lower.starts_with("cpu") {
+            return Err("device hint is CPU".to_string());
+        }
+        let dev_idx = lower
+            .strip_prefix("cuda")
+            .and_then(|s| s.trim_start_matches(':').parse::<i32>().ok())
+            .unwrap_or(0);
+        let ctx = CudaContext::new(dev_idx)
+            .map_err(|e| format!("CudaContext::new({dev_idx}) failed: {e}"))?;
+        let lib = KernelLibrary::load_default(Arc::clone(&ctx))
+            .map_err(|e| format!("KernelLibrary::load_default failed: {e}"))?;
+        let stream = CudaStream::new(Arc::clone(&ctx))
+            .map_err(|e| format!("CudaStream::new failed: {e}"))?;
+        let dispatcher = KernelDispatcher::new(Arc::clone(&ctx), lib);
+        let (_free, total) = ctx
+            .mem_info()
+            .map_err(|e| format!("ctx.mem_info failed: {e}"))?;
+        let device_name = ctx.props().name.clone();
+        let min_phys_free_bytes = CudaGpuRuntime::physical_vram_safety_floor(total);
+        Ok(Self {
+            ctx,
+            dispatcher,
+            stream,
+            device_name,
+            mem_limit_bytes: mem_limit_mb.saturating_mul(MIB),
+            total_vram_bytes: total,
+            min_phys_free_bytes,
+            vram_used_bytes: 0,
+            touch_seq: 0,
+            experts: HashMap::new(),
+            d_x: None,
+            d_x_cap: 0,
+            d_gate: None,
+            d_gate_cap: 0,
+            d_up: None,
+            d_up_cap: 0,
+            d_out: None,
+            d_out_cap: 0,
+            host_out_scratch: Vec::new(),
+        })
+    }
+
+    fn live_free_vram_bytes(&self) -> u64 {
+        self.ctx.mem_info().map(|(free, _)| free).unwrap_or(0)
+    }
+
+    fn live_free_vram_mb(&self) -> u64 {
+        self.live_free_vram_bytes() / MIB
+    }
+
+    fn ensure_scratch(&mut self, d_emb: usize, ed: usize, n_out: usize) -> Result<(), String> {
+        let x_bytes = d_emb * 4;
+        if self.d_x_cap < x_bytes {
+            self.d_x = Some(
+                CudaDeviceBuffer::alloc(Arc::clone(&self.ctx), x_bytes)
+                    .map_err(|e| format!("alloc d_x({x_bytes}): {e}"))?,
+            );
+            self.d_x_cap = x_bytes;
+        }
+        let ffn_bytes = ed * 4;
+        if self.d_gate_cap < ffn_bytes {
+            self.d_gate = Some(
+                CudaDeviceBuffer::alloc(Arc::clone(&self.ctx), ffn_bytes)
+                    .map_err(|e| format!("alloc d_gate({ffn_bytes}): {e}"))?,
+            );
+            self.d_gate_cap = ffn_bytes;
+        }
+        if self.d_up_cap < ffn_bytes {
+            self.d_up = Some(
+                CudaDeviceBuffer::alloc(Arc::clone(&self.ctx), ffn_bytes)
+                    .map_err(|e| format!("alloc d_up({ffn_bytes}): {e}"))?,
+            );
+            self.d_up_cap = ffn_bytes;
+        }
+        let out_bytes = n_out.max(1) * d_emb * 4;
+        if self.d_out_cap < out_bytes {
+            self.d_out = Some(
+                CudaDeviceBuffer::alloc(Arc::clone(&self.ctx), out_bytes)
+                    .map_err(|e| format!("alloc d_out({out_bytes}): {e}"))?,
+            );
+            self.d_out_cap = out_bytes;
+        }
+        Ok(())
+    }
+
+    fn store_expert(
+        &mut self,
+        payload: &[u8],
+        out_payload: &mut Vec<u8>,
+    ) -> Result<(), (RpcErrorCode, String)> {
+        let (meta, gate_bytes, up_bytes, down_bytes) =
+            StoreExpertMeta::decode_with_slices(payload)
+                .map_err(|e| (RpcErrorCode::InvalidRequest, e.to_string()))?;
+
+        let key = (meta.layer_idx, meta.expert_id);
+        self.touch_seq = self.touch_seq.saturating_add(1);
+        if let Some(existing) = self.experts.get_mut(&key) {
+            existing.last_touch_seq = self.touch_seq;
+            let resp = StoreExpertResponse {
+                status: STORE_STATUS_OK,
+                resident_experts: self.experts.len() as u32,
+                vram_used_mb: (self.vram_used_bytes / MIB) as u32,
+                vram_free_mb: self.live_free_vram_mb() as u32,
+            };
+            resp.encode_into(out_payload);
+            return Ok(());
+        }
+
+        let (Some(gate_q), Some(up_q), Some(down_q)) = (
+            OfloQuantFormat::from_u8(meta.gate_quant),
+            OfloQuantFormat::from_u8(meta.up_quant),
+            OfloQuantFormat::from_u8(meta.down_quant),
+        ) else {
+            let resp = StoreExpertResponse {
+                status: STORE_STATUS_UNSUPPORTED,
+                resident_experts: self.experts.len() as u32,
+                vram_used_mb: (self.vram_used_bytes / MIB) as u32,
+                vram_free_mb: self.live_free_vram_mb() as u32,
+            };
+            resp.encode_into(out_payload);
+            return Ok(());
+        };
+        let (Some(gate_l), Some(up_l), Some(down_l)) = (
+            OfloWeightLayout::from_u8(meta.gate_layout),
+            OfloWeightLayout::from_u8(meta.up_layout),
+            OfloWeightLayout::from_u8(meta.down_layout),
+        ) else {
+            let resp = StoreExpertResponse {
+                status: STORE_STATUS_UNSUPPORTED,
+                resident_experts: self.experts.len() as u32,
+                vram_used_mb: (self.vram_used_bytes / MIB) as u32,
+                vram_free_mb: self.live_free_vram_mb() as u32,
+            };
+            resp.encode_into(out_payload);
+            return Ok(());
+        };
+
+        let need_bytes = (gate_bytes.len() + up_bytes.len() + down_bytes.len()) as u64;
+        let live_free = self.live_free_vram_bytes();
+        let over_mem_limit = self.mem_limit_bytes > 0
+            && self.vram_used_bytes.saturating_add(need_bytes) > self.mem_limit_bytes;
+        let over_phys_floor = live_free
+            < self
+                .min_phys_free_bytes
+                .saturating_add(need_bytes)
+                .saturating_add(64 * MIB);
+        if over_mem_limit || over_phys_floor {
+            let resp = StoreExpertResponse {
+                status: STORE_STATUS_BUDGET_FULL,
+                resident_experts: self.experts.len() as u32,
+                vram_used_mb: (self.vram_used_bytes / MIB) as u32,
+                vram_free_mb: (live_free / MIB) as u32,
+            };
+            resp.encode_into(out_payload);
+            return Ok(());
+        }
+
+        let alloc_upload = |bytes: &[u8]| -> Result<CudaDeviceBuffer, (RpcErrorCode, String)> {
+            let buf = CudaDeviceBuffer::alloc(Arc::clone(&self.ctx), bytes.len())
+                .map_err(|e| (RpcErrorCode::ExecutionFailed, format!("vram alloc: {e}")))?;
+            buf.copy_from_host_sync(bytes)
+                .map_err(|e| (RpcErrorCode::ExecutionFailed, format!("vram h2d: {e}")))?;
+            Ok(buf)
+        };
+        let gate_buf = match alloc_upload(gate_bytes) {
+            Ok(b) => b,
+            Err(_) => {
+                let resp = StoreExpertResponse {
+                    status: STORE_STATUS_BUDGET_FULL,
+                    resident_experts: self.experts.len() as u32,
+                    vram_used_mb: (self.vram_used_bytes / MIB) as u32,
+                    vram_free_mb: self.live_free_vram_mb() as u32,
+                };
+                resp.encode_into(out_payload);
+                return Ok(());
+            }
+        };
+        let up_buf = match alloc_upload(up_bytes) {
+            Ok(b) => b,
+            Err(_) => {
+                let resp = StoreExpertResponse {
+                    status: STORE_STATUS_BUDGET_FULL,
+                    resident_experts: self.experts.len() as u32,
+                    vram_used_mb: (self.vram_used_bytes / MIB) as u32,
+                    vram_free_mb: self.live_free_vram_mb() as u32,
+                };
+                resp.encode_into(out_payload);
+                return Ok(());
+            }
+        };
+        let down_buf = match alloc_upload(down_bytes) {
+            Ok(b) => b,
+            Err(_) => {
+                let resp = StoreExpertResponse {
+                    status: STORE_STATUS_BUDGET_FULL,
+                    resident_experts: self.experts.len() as u32,
+                    vram_used_mb: (self.vram_used_bytes / MIB) as u32,
+                    vram_free_mb: self.live_free_vram_mb() as u32,
+                };
+                resp.encode_into(out_payload);
+                return Ok(());
+            }
+        };
+
+        self.vram_used_bytes = self.vram_used_bytes.saturating_add(need_bytes);
+        self.experts.insert(
+            key,
+            RemoteGpuExpertTriple {
+                gate: gate_buf,
+                up: up_buf,
+                down: down_buf,
+                d_emb: meta.d_emb,
+                ed: meta.ed,
+                gate_quant: gate_q,
+                up_quant: up_q,
+                down_quant: down_q,
+                gate_layout: gate_l,
+                up_layout: up_l,
+                down_layout: down_l,
+                gate_iq: (meta.iq_flags & 1) != 0,
+                up_iq: (meta.iq_flags & 2) != 0,
+                down_iq: (meta.iq_flags & 4) != 0,
+                bytes: need_bytes,
+                hits: 1,
+                last_touch_seq: self.touch_seq,
+            },
+        );
+        let resp = StoreExpertResponse {
+            status: STORE_STATUS_OK,
+            resident_experts: self.experts.len() as u32,
+            vram_used_mb: (self.vram_used_bytes / MIB) as u32,
+            vram_free_mb: self.live_free_vram_mb() as u32,
+        };
+        resp.encode_into(out_payload);
+        Ok(())
+    }
+
+    fn exec_moe_experts(
+        &mut self,
+        payload: &[u8],
+        out_payload: &mut Vec<u8>,
+    ) -> Result<(), (RpcErrorCode, String)> {
+        let (hdr, x_normed) = decode_exec_moe_request(payload)
+            .map_err(|e| (RpcErrorCode::InvalidRequest, e.to_string()))?;
+        let d_emb = hdr.d_emb as usize;
+        let ed = hdr.ed as usize;
+
+        let mut hit_indices: Vec<(usize, u16, f32)> = Vec::with_capacity(hdr.experts.len());
+        let mut executed_mask = 0u64;
+        for (i, &(eid, scale)) in hdr.experts.iter().enumerate() {
+            if let Some(exp) = self.experts.get(&(hdr.layer_idx, eid)) {
+                if exp.d_emb == hdr.d_emb && exp.ed == hdr.ed {
+                    executed_mask |= 1u64 << i;
+                    hit_indices.push((i, eid, scale));
+                }
+            }
+        }
+
+        if hit_indices.is_empty() {
+            out_payload.clear();
+            out_payload.extend_from_slice(&0u64.to_le_bytes());
+            return Ok(());
+        }
+
+        self.ensure_scratch(d_emb, ed, hit_indices.len())
+            .map_err(|e| (RpcErrorCode::ExecutionFailed, e))?;
+
+        let x_bytes = unsafe {
+            std::slice::from_raw_parts(x_normed.as_ptr() as *const u8, d_emb * 4)
+        };
+        self.d_x
+            .as_mut()
+            .unwrap()
+            .copy_from_host_sync(x_bytes)
+            .map_err(|e| (RpcErrorCode::ExecutionFailed, format!("d_x h2d: {e}")))?;
+
+        let d_x_ptr = self.d_x.as_ref().unwrap().dev_ptr();
+        let d_gate_ptr = self.d_gate.as_ref().unwrap().dev_ptr();
+        let d_up_ptr = self.d_up.as_ref().unwrap().dev_ptr();
+        let d_out_base = self.d_out.as_ref().unwrap().dev_ptr();
+        let stream_h = self.stream.raw();
+        let clamp_val = hdr.swiglu_clamp.unwrap_or(0.0);
+
+        for (out_slot, &(_, eid, scale)) in hit_indices.iter().enumerate() {
+            self.touch_seq = self.touch_seq.saturating_add(1);
+            let seq = self.touch_seq;
+            let exp = self.experts.get_mut(&(hdr.layer_idx, eid)).unwrap();
+            exp.hits = exp.hits.saturating_add(1);
+            exp.last_touch_seq = seq;
+
+            let d_slot_ptr =
+                CudaDevicePtr(d_out_base.as_raw() + (out_slot * d_emb * 4) as u64);
+
+            let launch_one = |weight_ptr: CudaDevicePtr,
+                              rows: u32,
+                              cols: u32,
+                              quant: OfloQuantFormat,
+                              layout: OfloWeightLayout,
+                              use_iq: bool,
+                              x_ptr: CudaDevicePtr,
+                              y_ptr: CudaDevicePtr,
+                              out_scale: f32|
+             -> Result<(), (RpcErrorCode, String)> {
+                let desc = OfloGemvDesc {
+                    weight_ptr: weight_ptr.as_raw(),
+                    x_ptr: x_ptr.as_raw(),
+                    y_ptr: y_ptr.as_raw(),
+                    rows,
+                    cols,
+                    quant_format: quant as u16,
+                    weight_layout: layout as u8,
+                    x_dtype: OfloActivationDtype::F32 as u8,
+                    y_dtype: OfloActivationDtype::F32 as u8,
+                    accumulate: 0,
+                    _pad: 0,
+                    scale: out_scale,
+                    _pad2: 0,
+                };
+                let res = unsafe {
+                    if use_iq && KernelDispatcher::gemv_iq_supports_cols(cols) {
+                        self.dispatcher.gemv_iq(stream_h, desc)
+                    } else {
+                        self.dispatcher.gemv(stream_h, desc)
+                    }
+                };
+                res.map_err(|e| (RpcErrorCode::ExecutionFailed, format!("remote moe gemv: {e}")))
+            };
+
+            launch_one(
+                exp.gate.dev_ptr(),
+                hdr.ed,
+                hdr.d_emb,
+                exp.gate_quant,
+                exp.gate_layout,
+                exp.gate_iq,
+                d_x_ptr,
+                d_gate_ptr,
+                1.0,
+            )?;
+            launch_one(
+                exp.up.dev_ptr(),
+                hdr.ed,
+                hdr.d_emb,
+                exp.up_quant,
+                exp.up_layout,
+                exp.up_iq,
+                d_x_ptr,
+                d_up_ptr,
+                1.0,
+            )?;
+
+            let act_res = unsafe {
+                match hdr.act_kind {
+                    0 => self.dispatcher.swiglu_clamp_f32(
+                        stream_h, d_gate_ptr, d_up_ptr, d_gate_ptr, hdr.ed, clamp_val,
+                    ),
+                    1 => self
+                        .dispatcher
+                        .geglu_f32(stream_h, d_gate_ptr, d_up_ptr, d_gate_ptr, hdr.ed),
+                    2 => self
+                        .dispatcher
+                        .gelu_tanh_f32(stream_h, d_gate_ptr, d_gate_ptr, hdr.ed),
+                    _ => self.dispatcher.swiglu_clamp_f32(
+                        stream_h, d_gate_ptr, d_up_ptr, d_gate_ptr, hdr.ed, 0.0,
+                    ),
+                }
+            };
+            act_res.map_err(|e| (RpcErrorCode::ExecutionFailed, format!("remote moe act: {e}")))?;
+
+            launch_one(
+                exp.down.dev_ptr(),
+                hdr.d_emb,
+                hdr.ed,
+                exp.down_quant,
+                exp.down_layout,
+                exp.down_iq,
+                d_gate_ptr,
+                d_slot_ptr,
+                scale,
+            )?;
+        }
+
+        self.stream
+            .synchronize()
+            .map_err(|e| (RpcErrorCode::ExecutionFailed, format!("remote moe sync: {e}")))?;
+
+        let out_bytes = hit_indices.len() * d_emb * 4;
+        if self.host_out_scratch.len() < out_bytes {
+            self.host_out_scratch.resize(out_bytes, 0);
+        }
+        self.d_out
+            .as_ref()
+            .unwrap()
+            .copy_to_host_sync(&mut self.host_out_scratch[..out_bytes])
+            .map_err(|e| (RpcErrorCode::ExecutionFailed, format!("remote moe d2h: {e}")))?;
+
+        out_payload.clear();
+        out_payload.reserve(8 + out_bytes);
+        out_payload.extend_from_slice(&executed_mask.to_le_bytes());
+        out_payload.extend_from_slice(&self.host_out_scratch[..out_bytes]);
+        Ok(())
+    }
+
+    /// Reclaims cold expert VRAM when external processes trigger WDDM pressure OR when idle.
+    fn reconcile_vram(&mut self, idle_secs: u64) -> (usize, u64) {
+        if self.experts.is_empty() {
+            return (0, 0);
+        }
+        let Ok((live_free, total)) = self.ctx.mem_info() else {
+            return (0, 0);
+        };
+        let target_reclaim = if live_free < self.min_phys_free_bytes {
+            self.min_phys_free_bytes
+                .saturating_sub(live_free)
+                .saturating_add(256 * MIB)
+        } else if idle_secs >= REMOTE_MOE_IDLE_SHRINK_SECS {
+            let idle_target_free = (total.saturating_mul(45)) / 100;
+            if live_free < idle_target_free {
+                idle_target_free.saturating_sub(live_free)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        if target_reclaim == 0 {
+            return (0, 0);
+        }
+
+        let mut victims: Vec<((u16, u16), u64, u64)> = self
+            .experts
+            .iter()
+            .map(|(&k, v)| (k, v.hits, v.last_touch_seq))
+            .collect();
+        victims.sort_unstable_by_key(|&(_, hits, seq)| (hits, seq));
+
+        let mut freed_count = 0usize;
+        let mut freed_bytes = 0u64;
+        for (k, _, _) in victims {
+            if freed_bytes >= target_reclaim {
+                break;
+            }
+            if let Some(removed) = self.experts.remove(&k) {
+                self.vram_used_bytes = self.vram_used_bytes.saturating_sub(removed.bytes);
+                freed_bytes = freed_bytes.saturating_add(removed.bytes);
+                freed_count += 1;
+            }
+        }
+        (freed_count, freed_bytes)
+    }
+}
 
 /// Real stage worker executor that dynamically loads an [`OfloEngine`] layer range on
 /// `OpKind::LoadPlan`, enforces `ValidatedModelContract` SHA-256 `contract_digest` parity,
-/// and delegates `ForwardStage`, `KvRollback`, and `CheckpointSsm` to [`EngineStageRpcExecutor`].
+/// delegates `ForwardStage`/`KvRollback`/`CheckpointSsm` to [`EngineStageRpcExecutor`],
+/// AND serves the Remote GDDR7 MoE Expert Tier (`StoreExpert`/`ExecMoeExperts`).
 type LoadedStageKey = (u16, u16, u16, [u8; 32]);
 
 struct DynamicEngineStageExecutor {
@@ -27,6 +545,9 @@ struct DynamicEngineStageExecutor {
     mem_limit_mb: u64,
     loaded_key: Mutex<Option<LoadedStageKey>>,
     inner: Mutex<Option<EngineStageRpcExecutor>>,
+    moe_store: Mutex<Option<RemoteGpuMoeStore>>,
+    moe_init_attempted: Mutex<bool>,
+    last_activity_epoch_ms: AtomicU64,
 }
 
 impl DynamicEngineStageExecutor {
@@ -36,6 +557,63 @@ impl DynamicEngineStageExecutor {
             mem_limit_mb,
             loaded_key: Mutex::new(None),
             inner: Mutex::new(None),
+            moe_store: Mutex::new(None),
+            moe_init_attempted: Mutex::new(false),
+            last_activity_epoch_ms: AtomicU64::new(now_epoch_ms()),
+        }
+    }
+
+    fn touch_activity(&self) {
+        self.last_activity_epoch_ms
+            .store(now_epoch_ms(), Ordering::Relaxed);
+    }
+
+    fn idle_secs(&self) -> u64 {
+        let last = self.last_activity_epoch_ms.load(Ordering::Relaxed);
+        now_epoch_ms().saturating_sub(last) / 1000
+    }
+
+    fn ensure_moe_store_initialized(&self) {
+        let mut attempted = self
+            .moe_init_attempted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *attempted {
+            return;
+        }
+        *attempted = true;
+        drop(attempted);
+        match RemoteGpuMoeStore::try_new(&self.device_hint, self.mem_limit_mb) {
+            Ok(store) => {
+                eprintln!(
+                    "[oflo-rpc] Remote GDDR7 MoE Expert Tier ready on {} ({} MiB total, {} MiB free, floor={} MiB)",
+                    store.device_name,
+                    store.total_vram_bytes / MIB,
+                    store.live_free_vram_mb(),
+                    store.min_phys_free_bytes / MIB,
+                );
+                *self.moe_store.lock().unwrap_or_else(|e| e.into_inner()) = Some(store);
+            }
+            Err(e) => {
+                eprintln!("[oflo-rpc] Remote GDDR7 MoE Expert Tier disabled ({e})");
+            }
+        }
+    }
+
+    fn reconcile_vram_pressure_and_idle(&self) {
+        let idle = self.idle_secs();
+        let mut guard = self.moe_store.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(store) = guard.as_mut() {
+            let (freed_n, freed_b) = store.reconcile_vram(idle);
+            if freed_n > 0 {
+                eprintln!(
+                    "[oflo-rpc] elastic VRAM governor reclaimed {} remote MoE experts ({:.1} MiB, idle={}s, live_free={} MiB)",
+                    freed_n,
+                    (freed_b as f64) / (MIB as f64),
+                    idle,
+                    store.live_free_vram_mb(),
+                );
+            }
         }
     }
 
@@ -177,6 +755,17 @@ impl StageExecutor for DynamicEngineStageExecutor {
                 return reported;
             }
         }
+        if let Some(store) = self
+            .moe_store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            let free_mb = store.live_free_vram_mb();
+            if free_mb > 0 {
+                return free_mb;
+            }
+        }
         self.mem_limit_mb
     }
 
@@ -312,6 +901,42 @@ impl StageExecutor for DynamicEngineStageExecutor {
         };
         exec.checkpoint_ssm(seq_id, payload)
     }
+
+    fn store_expert(
+        &self,
+        payload: &[u8],
+        out_payload: &mut Vec<u8>,
+    ) -> Result<(), (RpcErrorCode, String)> {
+        self.touch_activity();
+        self.ensure_moe_store_initialized();
+        let mut guard = self.moe_store.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(store) = guard.as_mut() else {
+            let resp = StoreExpertResponse {
+                status: STORE_STATUS_UNSUPPORTED,
+                resident_experts: 0,
+                vram_used_mb: 0,
+                vram_free_mb: 0,
+            };
+            resp.encode_into(out_payload);
+            return Ok(());
+        };
+        store.store_expert(payload, out_payload)
+    }
+
+    fn exec_moe_experts(
+        &self,
+        payload: &[u8],
+        out_payload: &mut Vec<u8>,
+    ) -> Result<(), (RpcErrorCode, String)> {
+        self.touch_activity();
+        let mut guard = self.moe_store.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(store) = guard.as_mut() else {
+            out_payload.clear();
+            out_payload.extend_from_slice(&0u64.to_le_bytes());
+            return Ok(());
+        };
+        store.exec_moe_experts(payload, out_payload)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -347,7 +972,7 @@ impl Default for RpcCliArgs {
             threads: std::thread::available_parallelism()
                 .map(|n| n.get().max(1))
                 .unwrap_or(8),
-            device: "CPU".to_string(),
+            device: "AUTO".to_string(),
             mem_limit_mb: 0,
             cluster_epoch: env_epoch,
             ratchet_epoch: true,
@@ -585,9 +1210,23 @@ fn main() {
             args.device.clone(),
             args.mem_limit_mb,
         ));
+        let gov_exec = Arc::clone(&executor);
+        let gov_task = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let e = Arc::clone(&gov_exec);
+                let _ = tokio::task::spawn_blocking(move || {
+                    e.reconcile_vram_pressure_and_idle();
+                })
+                .await;
+            }
+        });
         let handle = match spawn_rpc_server(cfg, executor).await {
             Ok(h) => h,
             Err(e) => {
+                gov_task.abort();
                 eprintln!("oflo-rpc failed binding {bind_addr}: {e}");
                 std::process::exit(1);
             }

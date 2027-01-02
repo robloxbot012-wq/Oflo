@@ -1073,7 +1073,7 @@ public partial class NetworkClusterSettingsPanel : UserControl
 
     private static readonly string[] TransitionalWaitKeywords =
     {
-        "relay", "llama.cpp", "rpc binary", "binary", "model", "coordinator",
+        "relay", "oflo native engine", "oflo rpc engine", "engine runtime", "llama.cpp", "rpc binary", "binary", "model", "coordinator",
         "shard", "sync", "artifact", "daemon", "connection", "peer", "server"
     };
 

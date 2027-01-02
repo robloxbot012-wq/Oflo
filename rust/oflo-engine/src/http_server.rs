@@ -373,6 +373,9 @@ pub struct EngineTelemetry {
     pub moe_cache_misses_total: AtomicU64,
     pub moe_cache_bytes_uploaded_total: AtomicU64,
     pub moe_cache_dio_bytes_total: AtomicU64,
+    pub remote_moe_peers: AtomicU64,
+    pub remote_moe_uploads_total: AtomicU64,
+    pub remote_moe_hits_total: AtomicU64,
     pub radix_prefix_hits_total: AtomicU64,
     pub radix_cached_tokens_total: AtomicU64,
     pub wddm_nonlocal_spill_bytes: AtomicU64,
@@ -383,11 +386,45 @@ pub struct EngineTelemetry {
     pub sse_chunks_total: AtomicU64,
     pub sse_bytes_total: AtomicU64,
     pub tool_calls_total: AtomicU64,
+    pub last_activity_epoch_ms: AtomicU64,
     pub ttft_us_ring: AtomicMetricsRing,
     pub sse_frame_ns_ring: AtomicMetricsRing,
 }
 
 impl EngineTelemetry {
+    #[inline]
+    fn now_epoch_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn touch_activity(&self) {
+        self.last_activity_epoch_ms
+            .store(Self::now_epoch_ms(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn idle_secs(&self) -> u64 {
+        if self.requests_processing.load(Ordering::Relaxed) > 0 {
+            return 0;
+        }
+        let now = Self::now_epoch_ms();
+        let last = self.last_activity_epoch_ms.load(Ordering::Relaxed);
+        if last == 0 {
+            // Stamp first observation so freshly booted idle engines wait the full idle window.
+            let _ = self.last_activity_epoch_ms.compare_exchange(
+                0,
+                now,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+            return 0;
+        }
+        now.saturating_sub(last) / 1000
+    }
     pub fn record_prefill(&self, tokens: u64, elapsed_us: u64, cached_tokens: u64) {
         self.prompt_tokens_total.fetch_add(tokens, Ordering::Relaxed);
         self.prompt_time_us_total
@@ -473,6 +510,21 @@ impl EngineTelemetry {
         push_prom_u64(dst, b"oflo:moe_cache_misses_total", moe_misses);
         push_prom_u64(dst, b"oflo:moe_cache_bytes_uploaded_total", moe_up);
         push_prom_u64(dst, b"oflo:moe_cache_dio_bytes_total", moe_dio);
+        push_prom_u64(
+            dst,
+            b"oflo:remote_moe_peers",
+            self.remote_moe_peers.load(Ordering::Relaxed),
+        );
+        push_prom_u64(
+            dst,
+            b"oflo:remote_moe_uploads_total",
+            self.remote_moe_uploads_total.load(Ordering::Relaxed),
+        );
+        push_prom_u64(
+            dst,
+            b"oflo:remote_moe_hits_total",
+            self.remote_moe_hits_total.load(Ordering::Relaxed),
+        );
         push_prom_u64(dst, b"oflo:radix_prefix_hits_total", radix_hits);
         push_prom_u64(dst, b"oflo:radix_cached_tokens_total", radix_toks);
         push_prom_u64(dst, b"oflo:wddm_nonlocal_spill_bytes", wddm_spill);
@@ -574,6 +626,7 @@ impl ActiveRequestGuard {
             .requests_processing
             .fetch_add(1, Ordering::Relaxed);
         telemetry.requests_total.fetch_add(1, Ordering::Relaxed);
+        telemetry.touch_activity();
         Self { telemetry }
     }
 }
@@ -583,6 +636,7 @@ impl Drop for ActiveRequestGuard {
         self.telemetry
             .requests_processing
             .fetch_sub(1, Ordering::Relaxed);
+        self.telemetry.touch_activity();
     }
 }
 
@@ -682,7 +736,7 @@ impl HttpServerState {
 
         let mut health_buf = BytesMut::with_capacity(model_id_json.len() + 96);
         health_buf
-            .extend_from_slice(br#"{"status":"ok","engine":"oflo-engine","version":"8.2.2","model":"#);
+            .extend_from_slice(br#"{"status":"ok","engine":"oflo-engine","version":"8.9.9-r2","model":"#);
         health_buf.extend_from_slice(&model_id_json);
         health_buf.put_u8(b'}');
         let health_ok_body = health_buf.freeze();
@@ -2777,7 +2831,7 @@ async fn handle_v1_health(State(state): State<HttpServerState>) -> Response {
             "status": if ready { "ok" } else { "loading" },
             "ready": ready,
             "engine": "oflo-engine",
-            "version": "8.2.2",
+            "version": "8.9.9-r2",
             "model": state.backend.model_id(),
             "requests_processing": req_proc,
             "requests_total": req_total,

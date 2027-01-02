@@ -180,14 +180,40 @@ where
                 args.force_track = Some(parsed);
                 i += 2;
             }
-            // Drop-in llama-server flag compatibility (accepted cleanly without error).
+            // Drop-in Strata / RPC arg compatibility (accepted cleanly without error).
             "-b" | "--batch-size" | "-np" | "--parallel" | "-ngl" | "--n-gpu-layers"
             | "--cache-type-k" | "--cache-type-v" | "--spec-type" | "--draft-max"
-            | "--slot-prompt-similarity" | "--alias" => {
+            | "--draft-min" | "--draft-p-min" | "--slot-prompt-similarity" | "--alias"
+            | "--load-mode" | "--fit" | "-cram" | "--cache-ram" | "--prio" | "--prio-batch"
+            | "--poll" | "--poll-batch" | "--cache-reuse" | "--keep" | "--log-verbosity"
+            | "-ot" | "--override-tensor" | "--device" | "-dev" | "--tensor-split" | "-ts"
+            | "--split-mode" | "-sm" | "-ncmoe" | "-ncffn" | "--moe-cache-mib"
+            | "--moe-cache-cpu-share" | "--strata-dio-qd" | "--spec-draft-n-max"
+            | "--spec-ngram-mod-n-min" | "--spec-ngram-mod-n-max" | "--spec-ngram-mod-n-match"
+            | "--spec-ngram-simple-size-n" | "--spec-ngram-simple-size-m" | "--kv-offload-dir"
+            | "--kv-unified-per-slot" | "--reasoning-format" | "--chat-template"
+            | "--chat-template-file" | "--moe-cache-mb" | "--lazy-mode" | "--strata-mode"
+            | "--kv-per-slot" | "--threads-batch" | "-tb" | "--threads-http" | "--api-key"
+            | "--timeout" | "--lora" | "--model-draft" | "--n-gpu-layers-draft"
+            | "--fit-target" => {
                 i += 2;
             }
-            "--metrics" | "--flash-attn" | "-fa" | "--cont-batching" | "--no-mmap"
-            | "--mlock" => {
+            "--flash-attn" | "-fa" => {
+                // Accepts both bare `--flash-attn` and `--flash-attn on|off|auto`.
+                if raw
+                    .get(i + 1)
+                    .is_some_and(|next| !next.starts_with('-'))
+                {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--metrics" | "--cont-batching" | "--no-cont-batching" | "-cb"
+            | "--no-mmap" | "--mlock" | "--no-webui" | "--offline" | "--no-cache-idle-slots"
+            | "--kv-unified" | "-kvu" | "--jinja" | "--lazy-load" | "--dio" | "--direct-io"
+            | "--no-warmup" | "--no-context-shift" | "--context-shift" | "--embeddings"
+            | "--reranking" | "--verbose" | "-v" | "--slots" | "-cmoe" | "--strata-mailbox" => {
                 i += 1;
             }
             other => {
@@ -268,7 +294,7 @@ impl BootstrapState {
             "elapsed_ms": elapsed_ms,
             "warm_index_hit": self.startup.warm_index_hit(),
             "engine": "oflo-engine",
-            "version": "8.2.2",
+            "version": "8.9.9-r2",
             "model": self.model_hint,
             "error": {
                 "code": if failed { "OFLO_ERR_MODEL_LOAD_FAILED" } else { "OFLO_ERR_MODEL_LOADING" },
@@ -309,7 +335,7 @@ impl BootstrapState {
                     "phase": phase.as_str(),
                     "phase_code": phase as u8,
                     "engine": "oflo-engine",
-                    "version": "8.2.2",
+                    "version": "8.9.9-r2",
                     "model": engine.model_id(),
                     "startup": startup_report,
                     "requests_processing": req_proc,
@@ -329,7 +355,7 @@ impl BootstrapState {
                     "phase": phase.as_str(),
                     "phase_code": phase as u8,
                     "engine": "oflo-engine",
-                    "version": "8.2.2",
+                    "version": "8.9.9-r2",
                     "model": engine.model_id(),
                     "startup": startup_report,
                 })),
@@ -612,6 +638,7 @@ async fn main() {
     let http_state_bg = http_state.clone();
     let args_bg = args.clone();
     let model_path_bg = model_path.clone();
+    let rt_handle_bg = tokio::runtime::Handle::current();
 
     let loader_thread = std::thread::Builder::new()
         .name("oflo-bootstrap-loader".to_string())
@@ -702,6 +729,19 @@ async fn main() {
                     let rep = engine.startup_timing_report();
                     let _ = bootstrap_bg.engine.set(Arc::clone(&engine));
                     http_state_bg.set_ready(true);
+                    let gov_engine = Arc::clone(&engine);
+                    rt_handle_bg.spawn(async move {
+                        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(2));
+                        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        loop {
+                            ticker.tick().await;
+                            let eng = Arc::clone(&gov_engine);
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = eng.reconcile_vram_pressure_and_idle();
+                            })
+                            .await;
+                        }
+                    });
                     eprintln!(
                         "oflo-engine loaded: {} (ready_streaming={:.1} ms, ready_full={:.1} ms, warm_index_hit={}, vram_layers={}/{})",
                         summarize_plan(&engine.plan),
@@ -781,6 +821,34 @@ mod tests {
         assert_eq!(parsed.ubatch_size, 2048);
         assert!((parsed.vram_cache_frac - 0.6).abs() < 1e-6);
         assert_eq!(parsed.rpc_peers.len(), 1);
+    }
+
+    #[test]
+    fn parses_full_strata_worker_slot_flags_without_error() {
+        let parsed = parse_cli_args([
+            "--host", "127.0.0.1",
+            "--port", "11442",
+            "--model", "D:\\models\\dsv41.gguf",
+            "--no-webui",
+            "--offline",
+            "--load-mode", "mmap",
+            "--fit", "off",
+            "-cram", "0",
+            "--no-cache-idle-slots",
+            "--kv-unified",
+            "--prio", "1",
+            "--poll", "50",
+            "--cache-reuse", "256",
+            "--keep", "512",
+            "--log-verbosity", "1",
+            "--jinja",
+            "-c", "32768",
+            "-ub", "2048",
+        ])
+        .expect("parse full strata flags");
+        assert_eq!(parsed.port, 11442);
+        assert_eq!(parsed.ctx_size, 32768);
+        assert_eq!(parsed.ubatch_size, 2048);
     }
 
     #[test]
@@ -924,5 +992,32 @@ mod tests {
 
         shutdown.notify_waiters();
         let _ = server.await;
+    }
+
+    #[test]
+    fn parses_full_wired_rpc_strata_plan_cli_args_and_preserves_rpc_peers() {
+        let parsed = parse_cli_args([
+            "--host", "127.0.0.1", "--port", "11436", "--model", "model.gguf",
+            "--no-webui", "--offline", "--load-mode", "mmap", "--lazy-mode", "on",
+            "--log-verbosity", "1", "-ngl", "999", "-np", "1", "-c", "32768",
+            "-b", "2048", "-ub", "2048", "--flash-attn", "on", "--cache-type-k", "q8_0",
+            "--cache-type-v", "q8_0", "--context-shift", "--keep", "512",
+            "--slot-prompt-similarity", "0.1", "--slots", "--metrics", "-cb", "-kvu",
+            "--kv-unified-per-slot", "32768", "-t", "5", "-tb", "5", "--prio", "1",
+            "--prio-batch", "0", "--poll", "50", "--poll-batch", "0",
+            "--cache-reuse", "256", "-cram", "256", "--rpc", "192.168.0.49:50052",
+            "--fit", "off", "--device", "CUDA0,RPC0", "--split-mode", "layer",
+            "--tensor-split", "0.9000,0.1000", "-ncmoe", "36", "--moe-cache-mib", "12036,0",
+            "--moe-cache-cpu-share", "0.54", "--strata-mailbox", "--strata-dio-qd", "32",
+            "-ot", ".*engram.*=CPU", "-ot", "token_embd\\.weight=RPC0[192.168.0.49:50052]",
+            "--spec-type", "ngram-mod,ngram-simple", "--spec-draft-n-max", "8",
+            "--spec-ngram-mod-n-min", "4", "--spec-ngram-mod-n-max", "8",
+            "--spec-ngram-mod-n-match", "8", "--spec-ngram-simple-size-n", "3",
+            "--spec-ngram-simple-size-m", "8",
+        ])
+        .expect("parse full wired_rpc strata args");
+        assert_eq!(parsed.port, 11436);
+        assert_eq!(parsed.rpc_peers.len(), 1);
+        assert_eq!(parsed.rpc_peers[0].to_string(), "192.168.0.49:50052");
     }
 }
