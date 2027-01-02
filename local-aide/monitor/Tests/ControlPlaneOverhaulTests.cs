@@ -675,6 +675,40 @@ public sealed class ControlPlaneOverhaulTests : IDisposable
         Assert.Equal(15UL, deltaEv.StateVersion);
     }
 
+    [Fact]
+    public void ResolveServerOnline_ColdStoppedControlSnapshot_NeverMarksLiveServerPcOffline()
+    {
+        var stoppedClusterServer = new ControlPlaneSnapshot(
+            Role: ConnectivityRole.ClusterServer,
+            Readiness: InferenceReadiness.Stopped,
+            ControlOnline: true,
+            LastError: "Engine not started");
+        var degradedClusterServer = new ControlPlaneSnapshot(
+            Role: ConnectivityRole.ClusterServer,
+            Readiness: InferenceReadiness.Degraded,
+            ControlOnline: true,
+            LastError: "Engine fault");
+
+        // Live local health probe (currentServerOnline=true) MUST keep the Server PC Online
+        // even when a cold oflo-mcp control snapshot still says Stopped and routerSnap is null.
+        Assert.True(StatsPoller.ResolveServerOnline(
+            ConnectivityRole.ClusterServer,
+            stoppedClusterServer,
+            currentServerOnline: true,
+            routerSnap: null,
+            connHealth: null,
+            isCachedFallback: false));
+
+        // Explicit Degraded state with no healthy router slots MUST remain offline so faults are visible.
+        Assert.False(StatsPoller.ResolveServerOnline(
+            ConnectivityRole.ClusterServer,
+            degradedClusterServer,
+            currentServerOnline: true,
+            routerSnap: null,
+            connHealth: null,
+            isCachedFallback: false));
+    }
+
     private sealed class DelegateHandler : HttpMessageHandler
     {
         private readonly Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> _fn;

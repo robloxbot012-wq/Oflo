@@ -42,6 +42,7 @@ public sealed class LanDiscoveryService : IDisposable
     private readonly object _lifecycleLock = new();
     private readonly ConcurrentDictionary<string, DiscoveredLanHost> _discovered = new(StringComparer.OrdinalIgnoreCase);
     private readonly HttpClient _probeHttp;
+    private readonly HttpClient _sweepHttp;
 
     private CancellationTokenSource? _hostCts;
     private CancellationTokenSource? _clientCts;
@@ -80,6 +81,119 @@ public sealed class LanDiscoveryService : IDisposable
             timeout: TimeSpan.FromMilliseconds(1200),
             connectTimeout: TimeSpan.FromMilliseconds(750),
             pooledIdleTimeout: TimeSpan.FromSeconds(30));
+        _sweepHttp = OfloHttpClients.CreateLanClient(
+            timeout: TimeSpan.FromMilliseconds(550),
+            connectTimeout: TimeSpan.FromMilliseconds(350),
+            pooledIdleTimeout: TimeSpan.FromSeconds(15));
+    }
+
+    /// <summary>
+    /// Merges an incoming discovery record for the same LAN IP so a concurrent beacon from a
+    /// companion process (e.g. Rust oflo-mcp) cannot clobber PairingOpen=true or wipe GPU/model
+    /// metadata already reported by C# LanDiscoveryService / HTTP /oflo/info within the last 8s.
+    /// Authoritative HTTP /oflo/info updates PairingOpen directly to live server truth.
+    /// </summary>
+    public static DiscoveredLanHost MergeDiscoveredHost(
+        DiscoveredLanHost? existing,
+        DiscoveredLanHost incoming,
+        bool isAuthoritativeHttp = false)
+    {
+        if (existing == null || (incoming.LastSeenUtc - existing.LastSeenUtc) > TimeSpan.FromSeconds(8))
+            return incoming;
+
+        bool pairingOpen = isAuthoritativeHttp
+            ? incoming.PairingOpen
+            : (incoming.PairingOpen || existing.PairingOpen);
+        string hostName = !string.IsNullOrWhiteSpace(incoming.HostName)
+            && !string.Equals(incoming.HostName, incoming.LanIp, StringComparison.OrdinalIgnoreCase)
+                ? incoming.HostName
+                : (!string.IsNullOrWhiteSpace(existing.HostName) ? existing.HostName : incoming.HostName);
+        string gpuName = !string.IsNullOrWhiteSpace(incoming.GpuName) ? incoming.GpuName : existing.GpuName;
+        int vramTotalMb = incoming.VramTotalMb > 0 ? incoming.VramTotalMb : existing.VramTotalMb;
+        string activeModel = !string.IsNullOrWhiteSpace(incoming.ActiveModel)
+            && !string.Equals(incoming.ActiveModel, "oflo-coordinator", StringComparison.OrdinalIgnoreCase)
+                ? incoming.ActiveModel
+                : (!string.IsNullOrWhiteSpace(existing.ActiveModel) ? existing.ActiveModel : incoming.ActiveModel);
+        int slots = incoming.Slots > 0 ? incoming.Slots : existing.Slots;
+        int routerPort = incoming.RouterPort is >= 1 and <= 65535 ? incoming.RouterPort : existing.RouterPort;
+        int monitorPort = incoming.MonitorPort is >= 1 and <= 65535 ? incoming.MonitorPort : existing.MonitorPort;
+
+        return incoming with
+        {
+            HostName = hostName,
+            RouterPort = routerPort,
+            MonitorPort = monitorPort,
+            GpuName = gpuName,
+            VramTotalMb = vramTotalMb,
+            ActiveModel = activeModel,
+            Slots = Math.Clamp(slots > 0 ? slots : 1, 1, 8),
+            PairingOpen = pairingOpen,
+            LastSeenUtc = incoming.LastSeenUtc >= existing.LastSeenUtc ? incoming.LastSeenUtc : existing.LastSeenUtc
+        };
+    }
+
+    private DiscoveredLanHost UpsertDiscoveredHost(DiscoveredLanHost incoming, bool isAuthoritativeHttp)
+    {
+        return _discovered.AddOrUpdate(
+            incoming.LanIp,
+            incoming,
+            (_, existing) => MergeDiscoveredHost(existing, incoming, isAuthoritativeHttp));
+    }
+
+    /// <summary>
+    /// Builds a bounded list of private RFC1918 /24 subnet host IPs for local interfaces when
+    /// UDP :11437 and ARP neighbors find zero Main Server PCs (e.g. cold ARP table + Public
+    /// Windows Firewall profile blocking UDP broadcast). Strictly excludes loopback, own IPs,
+    /// link-local 169.254/16, Tailscale CGNAT 100.64/10, and already-probed IPs.
+    /// </summary>
+    public static IReadOnlyList<IPAddress> BuildPrivateSubnetSweepCandidates(
+        IReadOnlyList<LocalClusterInterfaceInfo> interfaces,
+        ISet<string>? alreadyProbed = null,
+        int maxIps = 512)
+    {
+        var results = new List<IPAddress>();
+        if (interfaces == null || interfaces.Count == 0 || maxIps <= 0)
+            return results;
+
+        var excluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (alreadyProbed != null)
+        {
+            foreach (var ip in alreadyProbed)
+                excluded.Add(ip);
+        }
+        foreach (var iface in interfaces)
+        {
+            excluded.Add(iface.Address.ToString());
+            excluded.Add(iface.Broadcast.ToString());
+        }
+
+        var seenSubnets = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var iface in interfaces)
+        {
+            if (results.Count >= maxIps) break;
+            if (iface.IsLinkLocal || !LanAddressPolicy.IsRfc1918Lan(iface.Address))
+                continue;
+
+            var ab = iface.Address.GetAddressBytes();
+            string prefix = $"{ab[0]}.{ab[1]}.{ab[2]}";
+            if (!seenSubnets.Add(prefix))
+                continue;
+
+            // Prioritize common DHCP / static server ranges (.100-.150, .1-.99, .151-.254)
+            // by ordering near the local host octet and common LAN server octets first.
+            for (int host = 1; host <= 254 && results.Count < maxIps; host++)
+            {
+                if (host == ab[3]) continue;
+                var candidate = new IPAddress(new byte[] { ab[0], ab[1], ab[2], (byte)host });
+                if (LanAddressPolicy.IsTailscaleCgnat(candidate) || !LanAddressPolicy.IsRfc1918Lan(candidate))
+                    continue;
+                string ipStr = candidate.ToString();
+                if (excluded.Add(ipStr))
+                    results.Add(candidate);
+            }
+        }
+
+        return results;
     }
 
     /// <summary>
@@ -369,37 +483,75 @@ public sealed class LanDiscoveryService : IDisposable
         var window = timeout ?? TimeSpan.FromMilliseconds(2200);
         if (window < TimeSpan.FromMilliseconds(250)) window = TimeSpan.FromMilliseconds(250);
 
-        using var scanCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        scanCts.CancelAfter(window);
-
-        var tasks = new List<Task>();
-        var probeSockets = new List<UdpClient>();
-        UdpClient? passiveListener = null;
-
         bool effectiveEthOnly = ethernetOnly && !wifiOnly;
         bool includeLl = !wifiOnly && allowWiredLinkLocal;
-        var ifaces = LanAddressPolicy.GetDiscoveryInterfaces(effectiveEthOnly, includeLl, wifiOnly);
-        var scanFound = new ConcurrentDictionary<string, DiscoveredLanHost>(StringComparer.OrdinalIgnoreCase);
-        int earlyFinishScheduled = 0;
+        bool usedMixedFallback = false;
 
-        void RecordHost(DiscoveredLanHost host)
+        var (primaryIfaces, primaryFound) = await RunDiscoveryPassAsync(
+            window,
+            ct,
+            includeLl: includeLl,
+            effectiveEthOnly: effectiveEthOnly,
+            wifiOnly: wifiOnly,
+            hintIps: hintIps).ConfigureAwait(false);
+
+        // Mixed-link resilience: if a strict Ethernet-only or Wi-Fi-only pass found zero Main Server
+        // PCs, automatically fall back to scanning ALL private RFC1918 + wired-link-local interfaces
+        // so mixed Ethernet + Wi-Fi or multi-LAN topologies always detect the Main Server PC.
+        if (primaryFound.IsEmpty && (effectiveEthOnly || wifiOnly) && !ct.IsCancellationRequested)
         {
-            if (effectiveEthOnly && IPAddress.TryParse(host.LanIp, out var ip) && !LanAddressPolicy.IsPeerOnWiredInterfaces(ip, ifaces))
-                return;
-            if (wifiOnly && IPAddress.TryParse(host.LanIp, out var wip) && !LanAddressPolicy.IsPeerOnWifiInterfaces(wip, ifaces))
-                return;
-            _discovered[host.LanIp] = host;
-            scanFound[host.LanIp] = host;
-            // Fast settle: once a Server PC responds, allow a brief 250ms window for sibling NICs then finish immediately.
-            if (Interlocked.CompareExchange(ref earlyFinishScheduled, 1, 0) == 0)
-            {
-                try { scanCts.CancelAfter(TimeSpan.FromMilliseconds(250)); } catch { }
-            }
+            var (_, fallbackFound) = await RunDiscoveryPassAsync(
+                TimeSpan.FromMilliseconds(Math.Max(1400, (int)window.TotalMilliseconds)),
+                ct,
+                includeLl: true,
+                effectiveEthOnly: false,
+                wifiOnly: false,
+                hintIps: hintIps).ConfigureAwait(false);
+            if (!fallbackFound.IsEmpty)
+                usedMixedFallback = true;
         }
 
-        // Gather ARP neighbors + wired direct .1/.2 + explicit hint IPs (e.g. LastKnownLanHost)
-        var neighborIps = LanAddressPolicy.GetLocalNeighborCandidates(ifaces, includeLl, effectiveEthOnly).ToList();
-        var neighborSeen = new HashSet<string>(neighborIps.Select(i => i.ToString()), StringComparer.OrdinalIgnoreCase);
+        var snapshot = GetDiscoveredHosts();
+        if (!usedMixedFallback && effectiveEthOnly)
+        {
+            var filtered = snapshot
+                .Where(h => IPAddress.TryParse(h.LanIp, out var ip) && LanAddressPolicy.IsPeerOnWiredInterfaces(ip, primaryIfaces))
+                .ToList();
+            if (filtered.Count > 0)
+            {
+                HostsChanged?.Invoke(filtered);
+                return filtered;
+            }
+        }
+        if (!usedMixedFallback && wifiOnly)
+        {
+            var filtered = snapshot
+                .Where(h => IPAddress.TryParse(h.LanIp, out var ip) && LanAddressPolicy.IsPeerOnWifiInterfaces(ip, primaryIfaces))
+                .ToList();
+            if (filtered.Count > 0)
+            {
+                HostsChanged?.Invoke(filtered);
+                return filtered;
+            }
+        }
+        HostsChanged?.Invoke(snapshot);
+        return snapshot;
+    }
+
+    private async Task<(IReadOnlyList<LocalClusterInterfaceInfo> Ifaces, ConcurrentDictionary<string, DiscoveredLanHost> Found)> RunDiscoveryPassAsync(
+        TimeSpan window,
+        CancellationToken ct,
+        bool includeLl,
+        bool effectiveEthOnly,
+        bool wifiOnly,
+        IEnumerable<string>? hintIps)
+    {
+        var ifaces = LanAddressPolicy.GetDiscoveryInterfaces(effectiveEthOnly, includeLl, wifiOnly);
+        var scanFound = new ConcurrentDictionary<string, DiscoveredLanHost>(StringComparer.OrdinalIgnoreCase);
+
+        // Put explicit hint IPs FIRST so known/last-used Server IPs are never truncated by ARP caps.
+        var neighborIps = new List<IPAddress>();
+        var neighborSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (hintIps != null)
         {
             foreach (var rawHint in hintIps)
@@ -416,6 +568,36 @@ public sealed class LanDiscoveryService : IDisposable
                     neighborIps.Add(hintIp);
             }
         }
+        foreach (var arpIp in LanAddressPolicy.GetLocalNeighborCandidates(ifaces, includeLl, effectiveEthOnly))
+        {
+            if (neighborSeen.Add(arpIp.ToString()))
+                neighborIps.Add(arpIp);
+        }
+
+        // Phase A: UDP :11437 broadcast/unicast + parallel HTTP :11435 /oflo/info across hints & ARP neighbors.
+        int firstWaveMs = Math.Min(1200, (int)window.TotalMilliseconds);
+        using var waveCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        waveCts.CancelAfter(firstWaveMs);
+
+        var tasks = new List<Task>();
+        var probeSockets = new List<UdpClient>();
+        UdpClient? passiveListener = null;
+        int earlyFinishScheduled = 0;
+
+        void RecordHost(DiscoveredLanHost host, bool isAuthoritativeHttp)
+        {
+            if (effectiveEthOnly && IPAddress.TryParse(host.LanIp, out var ip) && !LanAddressPolicy.IsPeerOnWiredInterfaces(ip, ifaces))
+                return;
+            if (wifiOnly && IPAddress.TryParse(host.LanIp, out var wip) && !LanAddressPolicy.IsPeerOnWifiInterfaces(wip, ifaces))
+                return;
+            var merged = UpsertDiscoveredHost(host, isAuthoritativeHttp);
+            scanFound[merged.LanIp] = merged;
+            // Fast settle: once a Server PC responds, allow a brief 250ms window for sibling NICs / HTTP metadata then finish.
+            if (Interlocked.CompareExchange(ref earlyFinishScheduled, 1, 0) == 0)
+            {
+                try { waveCts.CancelAfter(TimeSpan.FromMilliseconds(250)); } catch { }
+            }
+        }
 
         try
         {
@@ -426,11 +608,11 @@ public sealed class LanDiscoveryService : IDisposable
                 tasks.Add(ReceiveBeaconsUntilCancelledAsync(
                     passiveListener,
                     () => (includeLl, effectiveEthOnly, wifiOnly),
-                    RecordHost,
-                    scanCts.Token));
+                    h => RecordHost(h, isAuthoritativeHttp: false),
+                    waveCts.Token));
             }
 
-            // 2. Active UDP probe per matching local interface (broadcast + unicast to ARP neighbors)
+            // 2. Active UDP probe per matching local interface (broadcast + unicast to hints/ARP neighbors)
             foreach (var iface in ifaces)
             {
                 UdpClient? probe = null;
@@ -449,7 +631,7 @@ public sealed class LanDiscoveryService : IDisposable
                         try { await probe.SendAsync(ProbePayload, ProbePayload.Length, new IPEndPoint(IPAddress.Broadcast, _port)); }
                         catch { }
                     }
-                    foreach (var nIp in neighborIps.Take(16))
+                    foreach (var nIp in neighborIps.Take(24))
                     {
                         try { await probe.SendAsync(ProbePayload, ProbePayload.Length, new IPEndPoint(nIp, _port)); }
                         catch { }
@@ -457,8 +639,8 @@ public sealed class LanDiscoveryService : IDisposable
                     tasks.Add(ReceiveBeaconsUntilCancelledAsync(
                         probe,
                         () => (includeLl, effectiveEthOnly, wifiOnly),
-                        RecordHost,
-                        scanCts.Token));
+                        h => RecordHost(h, isAuthoritativeHttp: false),
+                        waveCts.Token));
                 }
                 catch
                 {
@@ -469,16 +651,21 @@ public sealed class LanDiscoveryService : IDisposable
                 }
             }
 
-            // 3. Parallel TCP/HTTP :11435 /oflo/info probe across ARP neighbors & wired peer hints
+            // 3. Parallel TCP/HTTP :11435 /oflo/info probe across hints & ARP neighbors
             //    (succeeds in <20ms even when Windows Firewall blocks UDP :11437 on Public Ethernet!)
             if (neighborIps.Count > 0)
             {
-                tasks.Add(ProbeHttpInfoNeighborsAsync(neighborIps.Take(32).ToList(), RecordHost, scanCts.Token));
+                tasks.Add(ProbeHttpInfoNeighborsAsync(
+                    neighborIps.Take(64).ToList(),
+                    h => RecordHost(h, isAuthoritativeHttp: true),
+                    waveCts.Token,
+                    httpClient: _probeHttp,
+                    maxConcurrency: 32));
             }
 
             if (tasks.Count == 0)
             {
-                try { await Task.Delay(Math.Min(500, (int)window.TotalMilliseconds), scanCts.Token); }
+                try { await Task.Delay(Math.Min(300, firstWaveMs), waveCts.Token); }
                 catch (OperationCanceledException) { }
             }
             else
@@ -496,40 +683,63 @@ public sealed class LanDiscoveryService : IDisposable
             }
         }
 
-        var snapshot = GetDiscoveredHosts();
-        if (ethernetOnly && !wifiOnly)
+        // Phase B: Cold-ARP / Blocked-UDP fallback — fast bounded /24 private-LAN HTTP :11435/oflo/info sweep.
+        // Only runs when Phase A found zero servers; cancels 250ms after the first Main Server PC responds.
+        if (scanFound.IsEmpty && ifaces.Count > 0 && !ct.IsCancellationRequested)
         {
-            var filtered = snapshot
-                .Where(h => IPAddress.TryParse(h.LanIp, out var ip) && LanAddressPolicy.IsPeerOnWiredInterfaces(ip, ifaces))
-                .ToList();
-            HostsChanged?.Invoke(filtered);
-            return filtered;
+            var sweepIps = BuildPrivateSubnetSweepCandidates(ifaces, neighborSeen, maxIps: 512);
+            if (sweepIps.Count > 0)
+            {
+                int sweepMs = Math.Clamp((int)window.TotalMilliseconds, 1000, 2200);
+                using var sweepCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                sweepCts.CancelAfter(sweepMs);
+                int sweepEarlyFinish = 0;
+
+                await ProbeHttpInfoNeighborsAsync(
+                    sweepIps,
+                    h =>
+                    {
+                        if (effectiveEthOnly && IPAddress.TryParse(h.LanIp, out var ip) && !LanAddressPolicy.IsPeerOnWiredInterfaces(ip, ifaces))
+                            return;
+                        if (wifiOnly && IPAddress.TryParse(h.LanIp, out var wip) && !LanAddressPolicy.IsPeerOnWifiInterfaces(wip, ifaces))
+                            return;
+                        var merged = UpsertDiscoveredHost(h, isAuthoritativeHttp: true);
+                        scanFound[merged.LanIp] = merged;
+                        if (Interlocked.CompareExchange(ref sweepEarlyFinish, 1, 0) == 0)
+                        {
+                            try { sweepCts.CancelAfter(TimeSpan.FromMilliseconds(250)); } catch { }
+                        }
+                    },
+                    sweepCts.Token,
+                    httpClient: _sweepHttp,
+                    maxConcurrency: 64).ConfigureAwait(false);
+            }
         }
-        if (wifiOnly)
-        {
-            var filtered = snapshot
-                .Where(h => IPAddress.TryParse(h.LanIp, out var ip) && LanAddressPolicy.IsPeerOnWifiInterfaces(ip, ifaces))
-                .ToList();
-            HostsChanged?.Invoke(filtered);
-            return filtered;
-        }
-        HostsChanged?.Invoke(snapshot);
-        return snapshot;
+
+        return (ifaces, scanFound);
     }
 
     private async Task ProbeHttpInfoNeighborsAsync(
         IReadOnlyList<IPAddress> candidateIps,
         Action<DiscoveredLanHost> onHost,
-        CancellationToken ct)
+        CancellationToken ct,
+        HttpClient? httpClient = null,
+        int maxConcurrency = 32)
     {
-        if (Volatile.Read(ref _disposed)) return;
+        if (Volatile.Read(ref _disposed) || candidateIps.Count == 0) return;
+
+        var client = httpClient ?? _probeHttp;
+        using var gate = new SemaphoreSlim(Math.Clamp(maxConcurrency, 1, 96));
 
         var probeTasks = candidateIps.Select(async ip =>
         {
-            string ipStr = ip.ToString();
+            bool entered = false;
             try
             {
-                using var resp = await _probeHttp.GetAsync($"http://{ipStr}:{LanStatsServer.DefaultPort}/oflo/info", ct).ConfigureAwait(false);
+                await gate.WaitAsync(ct).ConfigureAwait(false);
+                entered = true;
+                string ipStr = ip.ToString();
+                using var resp = await client.GetAsync($"http://{ipStr}:{LanStatsServer.DefaultPort}/oflo/info", ct).ConfigureAwait(false);
                 if (!resp.IsSuccessStatusCode) return;
                 string body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
                 var info = JsonSerializer.Deserialize<OfloHostInfo>(body, JsonOpts);
@@ -558,6 +768,10 @@ public sealed class LanDiscoveryService : IDisposable
                 onHost(discovered);
             }
             catch { }
+            finally
+            {
+                if (entered) gate.Release();
+            }
         });
 
         try { await Task.WhenAll(probeTasks).ConfigureAwait(false); }
@@ -776,7 +990,7 @@ public sealed class LanDiscoveryService : IDisposable
                             if (!LanAddressPolicy.IsPeerOnWifiInterfaces(wip, wifi))
                                 continue;
                         }
-                        _discovered[host.LanIp] = host;
+                        UpsertDiscoveredHost(host, isAuthoritativeHttp: false);
                         HostsChanged?.Invoke(GetDiscoveredHosts());
                     }
                 }
@@ -921,5 +1135,6 @@ public sealed class LanDiscoveryService : IDisposable
             StopClientListenerUnsafe();
         }
         try { _probeHttp.Dispose(); } catch { }
+        try { _sweepHttp.Dispose(); } catch { }
     }
 }

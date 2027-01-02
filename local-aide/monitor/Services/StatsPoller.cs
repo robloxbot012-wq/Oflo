@@ -248,6 +248,10 @@ public sealed partial class StatsPoller : IDisposable
             {
                 if (controlSnap.EffectiveServerOnline)
                     return true;
+                // When local stats already verified the engine/router is healthy, never overwrite
+                // ServerOnline to false just because a cold control snapshot still reports Stopped.
+                if (controlSnap.Readiness != InferenceReadiness.Degraded && currentServerOnline)
+                    return true;
                 // If control plane explicitly reports Degraded/Stopped, only allow healthy router recovery
                 // when router reports active un-locked slots.
                 return routerSnap != null && !routerSnap.Locked && routerSnap.Slots.Count > 0;

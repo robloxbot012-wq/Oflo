@@ -762,4 +762,75 @@ public sealed class LanPairingAndPolicyTests
         Assert.Equal(1.25, parsed.DpoRewardMargin);
         Assert.Equal(0.81, parsed.DpoWinAccuracy);
     }
+
+    [Fact]
+    public void LanDiscovery_MergeDiscoveredHost_PreservesPairingOpenAndGpuMetadata_AgainstStaleBeacon()
+    {
+        var t0 = DateTimeOffset.UtcNow;
+        var fromCSharp = new DiscoveredLanHost(
+            HostName: "SERVERPC",
+            LanIp: "192.168.0.101",
+            RouterPort: 11434,
+            MonitorPort: 11435,
+            GpuName: "NVIDIA RTX PRO 4000 Blackwell",
+            VramTotalMb: 24467,
+            ActiveModel: "gguf/DeepSeek-V4.1",
+            Slots: 1,
+            PairingOpen: true,
+            LastSeenUtc: t0);
+        var fromRustBeacon = new DiscoveredLanHost(
+            HostName: "SERVERPC",
+            LanIp: "192.168.0.101",
+            RouterPort: 11434,
+            MonitorPort: 11435,
+            GpuName: "",
+            VramTotalMb: 0,
+            ActiveModel: "oflo-coordinator",
+            Slots: 1,
+            PairingOpen: false,
+            LastSeenUtc: t0.AddMilliseconds(5));
+
+        var merged = LanDiscoveryService.MergeDiscoveredHost(fromCSharp, fromRustBeacon, isAuthoritativeHttp: false);
+        Assert.True(merged.PairingOpen);
+        Assert.Equal("NVIDIA RTX PRO 4000 Blackwell", merged.GpuName);
+        Assert.Equal(24467, merged.VramTotalMb);
+        Assert.Equal("gguf/DeepSeek-V4.1", merged.ActiveModel);
+
+        // Authoritative HTTP /oflo/info DOES update PairingOpen to false once pairing closes.
+        var closedHttp = fromCSharp with { PairingOpen = false, LastSeenUtc = t0.AddSeconds(1) };
+        var mergedAuth = LanDiscoveryService.MergeDiscoveredHost(merged, closedHttp, isAuthoritativeHttp: true);
+        Assert.False(mergedAuth.PairingOpen);
+    }
+
+    [Fact]
+    public void LanDiscovery_BuildPrivateSubnetSweepCandidates_ExcludesOwnAlreadyProbedAndTailscale()
+    {
+        var ifaces = new List<LocalClusterInterfaceInfo>
+        {
+            new(
+                Address: IPAddress.Parse("192.168.0.49"),
+                Broadcast: IPAddress.Parse("192.168.0.255"),
+                NicName: "Ethernet",
+                LinkClass: ClusterLinkClass.WiredEthernet,
+                SpeedMbps: 2500,
+                IsLinkLocal: false,
+                SubnetMask: IPAddress.Parse("255.255.255.0")),
+            new(
+                Address: IPAddress.Parse("100.64.10.20"),
+                Broadcast: IPAddress.Parse("100.64.10.255"),
+                NicName: "Tailscale",
+                LinkClass: ClusterLinkClass.Wifi,
+                SpeedMbps: 1000,
+                IsLinkLocal: false,
+                SubnetMask: IPAddress.Parse("255.255.255.0"))
+        };
+        var probed = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "192.168.0.1" };
+        var candidates = LanDiscoveryService.BuildPrivateSubnetSweepCandidates(ifaces, probed);
+
+        Assert.Contains(IPAddress.Parse("192.168.0.101"), candidates);
+        Assert.DoesNotContain(IPAddress.Parse("192.168.0.49"), candidates);
+        Assert.DoesNotContain(IPAddress.Parse("192.168.0.1"), candidates);
+        Assert.All(candidates, ip => Assert.True(LanAddressPolicy.IsRfc1918Lan(ip)));
+        Assert.All(candidates, ip => Assert.False(LanAddressPolicy.IsTailscaleCgnat(ip)));
+    }
 }

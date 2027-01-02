@@ -333,6 +333,8 @@ pub fn build_control_plane_snapshot(st: &ClusterSupervisorState) -> ControlPlane
     let catalog_snap = st.catalog.snapshot(false);
     let downloads = st.hf_downloads.list_downloads();
     let training_lock = st.evaluate_training_lock();
+    let engine_dir = st.config_store.resolve_engine_dir();
+    let (engine_port, router_port) = resolve_effective_engine_and_router_ports(&engine_dir);
     let (mut readiness, mut detail) = st.process_supervisor.readiness();
     if training_lock.active_locked {
         readiness = InferenceReadiness::TrainingLocked;
@@ -343,6 +345,44 @@ pub fn build_control_plane_snapshot(st: &ClusterSupervisorState) -> ControlPlane
         };
     } else if role.delegates_to_remote_server() && readiness == InferenceReadiness::Stopped {
         detail = "Delegated to paired remote server".to_string();
+    } else if role.owns_local_inference() && readiness == InferenceReadiness::Stopped {
+        // Reconcile cold daemon readiness with already-running local inference (e.g. engine
+        // started by Oflo.exe or Cluster InferenceOrchestratorActor) so the Main Server PC
+        // never falsely reports "Offline" while actively serving.
+        let orch_reconfiguring = st
+            .inference_orchestrator
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|h| {
+                let ph = h.snapshot().orchestrator_phase;
+                ph.eq_ignore_ascii_case("reconfiguring") || ph.eq_ignore_ascii_case("draining")
+            });
+        if orch_reconfiguring {
+            readiness = InferenceReadiness::Loading;
+            detail = "Cluster inference topology starting/reconfiguring".to_string();
+        } else {
+            let has_test_override = st
+                .process_supervisor
+                .micro_probe_url_override
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some();
+            if !has_test_override {
+                let probe_local_port = |p: u16| -> bool {
+                    if p == 0 {
+                        return false;
+                    }
+                    let addr = SocketAddr::from(([127, 0, 0, 1], p));
+                    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(35)).is_ok()
+                };
+                if probe_local_port(router_port) || probe_local_port(engine_port) {
+                    readiness = InferenceReadiness::Ready;
+                    detail = format!("Local inference endpoint active on :{router_port}");
+                    st.process_supervisor.set_readiness(readiness, &detail);
+                }
+            }
+        }
     }
 
     let active_model_id = if !cfg.active_model.tag.trim().is_empty() {
@@ -394,8 +434,6 @@ pub fn build_control_plane_snapshot(st: &ClusterSupervisorState) -> ControlPlane
     let (ram_total_mb, ram_free_mb) = profiler::probe_total_and_free_ram_mb();
     let (physical_cores, _) = profiler::probe_local_cpu_core_counts();
     let control_port = *st.bound_port.lock().unwrap_or_else(|e| e.into_inner());
-    let engine_dir = st.config_store.resolve_engine_dir();
-    let (engine_port, router_port) = resolve_effective_engine_and_router_ports(&engine_dir);
 
     ControlPlaneSnapshot {
         state_version: st.event_hub.current_version(),

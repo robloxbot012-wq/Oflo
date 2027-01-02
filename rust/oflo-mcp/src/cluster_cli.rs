@@ -1160,6 +1160,7 @@ pub async fn run_cluster_daemon_cli(args: &[String], is_worker: bool) -> i32 {
         let beacon_vram_mb = beacon_profile.total_vram_mb().min(i32::MAX as u64) as i32;
         let store_for_mode = Arc::clone(&store);
         let store_for_pkt = Arc::clone(&store);
+        let pairing_for_pkt = Arc::clone(&sup.pairing);
         discovery.start_cluster_beacon_with_mode_provider(
             move || {
                 let c = store_for_mode.load();
@@ -1184,7 +1185,7 @@ pub async fn run_cluster_daemon_cli(args: &[String], is_worker: bool) -> i32 {
                     vram_total_mb: beacon_vram_mb,
                     active_model: model,
                     slots,
-                    pairing_open: false,
+                    pairing_open: pairing_for_pkt.is_pairing_open(),
                 }
             },
         );

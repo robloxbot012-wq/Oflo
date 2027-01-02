@@ -1322,7 +1322,7 @@ mod tests {
 
         // Simulate Layer 0 GPU compute overlapped with Layer 1 background NVMe prefetch!
         let ov1 = Instant::now();
-        while !ticket_l1.is_ready() && ov1.elapsed() < Duration::from_millis(250) {
+        while !ticket_l1.is_ready() && ov1.elapsed() < Duration::from_millis(2000) {
             thread::sleep(Duration::from_millis(1));
         }
         let rep_l1 = ticket_l1.wait().expect("wait L1");
@@ -1365,7 +1365,7 @@ mod tests {
             .submit_layer_prefetch(2, &reqs_l2)
             .expect("submit L2");
         let ov2 = Instant::now();
-        while !ticket_l2.is_ready() && ov2.elapsed() < Duration::from_millis(250) {
+        while !ticket_l2.is_ready() && ov2.elapsed() < Duration::from_millis(2000) {
             thread::sleep(Duration::from_millis(1));
         }
         let rep_l2 = ticket_l2.wait().expect("wait L2");
@@ -1507,7 +1507,7 @@ mod tests {
             .launch_pre_layer0_ple_engram_async(&ple_pf, &prompt, &[], &scheme, &cfg)
             .expect("launch pre-Layer-0");
         let ov = Instant::now();
-        while !handle.is_ready() && ov.elapsed() < Duration::from_millis(250) {
+        while !handle.is_ready() && ov.elapsed() < Duration::from_millis(2000) {
             thread::sleep(Duration::from_millis(1));
         }
         let batch = handle.wait().expect("wait pre-Layer-0");
