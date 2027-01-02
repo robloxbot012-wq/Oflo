@@ -904,7 +904,6 @@ fn forward_dsv41_layer_range<W: CpuTypedWeightReader>(
     let d_emb = contract.d_emb;
     let hc_dim = 4 * d_emb;
     let mut pre_prev = [0.25_f32; 4];
-    let mut has_pre_prev = layer_range.start > 0;
     let mut attn_pre = [0.0_f32; 4];
     let mut attn_post = [0.0_f32; 4];
     let mut attn_comb = [0.0_f32; 16];
@@ -942,11 +941,7 @@ fn forward_dsv41_layer_range<W: CpuTypedWeightReader>(
             &mut attn_post,
             &mut attn_comb,
         );
-        if has_pre_prev {
-            dsv41_hc_pre_f32(&scratch.hc_streams[..hc_dim], &pre_prev, &mut scratch.hidden[..d_emb]);
-        } else {
-            scratch.hidden[..d_emb].copy_from_slice(&scratch.hc_streams[..d_emb]);
-        }
+        dsv41_hc_pre_f32(&scratch.hc_streams[..hc_dim], &attn_pre, &mut scratch.hidden[..d_emb]);
 
         // 2. Attention RMSNorm + Q/KV projections
         apply_norm_kind_f32(
@@ -1066,8 +1061,7 @@ fn forward_dsv41_layer_range<W: CpuTypedWeightReader>(
             &mut ffn_comb,
         );
         pre_prev = ffn_pre;
-        has_pre_prev = true;
-        dsv41_hc_pre_f32(&scratch.hc_streams[..hc_dim], &attn_pre, &mut scratch.hidden[..d_emb]);
+        dsv41_hc_pre_f32(&scratch.hc_streams[..hc_dim], &ffn_pre, &mut scratch.hidden[..d_emb]);
         apply_norm_kind_f32(
             &scratch.hidden[..d_emb],
             layer.ffn_norm,

@@ -696,6 +696,10 @@ public sealed class LanPairingAndPolicyTests
                 }
             }, projectCompatFiles: false);
 
+            // Pre-warm hostServer.GetSnapshot() once before polling so cold CI VM WMI/registry probes
+            // do not cause the first 3s HTTP client poll to time out and trip the peer circuit breaker.
+            _ = hostServer.GetSnapshot();
+
             var syncedTcs = new TaskCompletionSource<OfloConfig>(TaskCreationOptions.RunContinuationsAsynchronously);
             var clientTel = new TelemetryStore(clientStateDir);
             using var poller = new StatsPoller(clientTel, clientCfgStore);

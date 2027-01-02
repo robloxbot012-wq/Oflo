@@ -20,9 +20,12 @@ use std::sync::{Arc, Mutex};
 /// Real stage worker executor that dynamically loads an [`OfloEngine`] layer range on
 /// `OpKind::LoadPlan`, enforces `ValidatedModelContract` SHA-256 `contract_digest` parity,
 /// and delegates `ForwardStage`, `KvRollback`, and `CheckpointSsm` to [`EngineStageRpcExecutor`].
+type LoadedStageKey = (u16, u16, u16, [u8; 32]);
+
 struct DynamicEngineStageExecutor {
     device_hint: String,
     mem_limit_mb: u64,
+    loaded_key: Mutex<Option<LoadedStageKey>>,
     inner: Mutex<Option<EngineStageRpcExecutor>>,
 }
 
@@ -31,8 +34,84 @@ impl DynamicEngineStageExecutor {
         Self {
             device_hint: device_hint.into(),
             mem_limit_mb,
+            loaded_key: Mutex::new(None),
             inner: Mutex::new(None),
         }
+    }
+
+    fn resolve_local_model_path(raw_path: &str) -> std::path::PathBuf {
+        let direct = Path::new(raw_path);
+        if direct.is_file() {
+            return direct.to_path_buf();
+        }
+        let Some(fname) = direct.file_name().and_then(|n| n.to_str()) else {
+            return direct.to_path_buf();
+        };
+        let mut roots: Vec<std::path::PathBuf> = Vec::new();
+        if let Ok(cache) = std::env::var("OFLO_CACHE") {
+            if !cache.trim().is_empty() {
+                roots.push(std::path::PathBuf::from(cache.trim()));
+            }
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(std::path::PathBuf::from))
+        {
+            let state_cfg = home.join("local-aide").join("state").join("oflo-config.json");
+            if let Ok(raw) = std::fs::read_to_string(&state_cfg) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if let Some(arr) = val.get("ggufModelDirs").and_then(|v| v.as_array()) {
+                        for item in arr {
+                            if let Some(s) = item.as_str() {
+                                if !s.trim().is_empty() {
+                                    roots.push(std::path::PathBuf::from(s.trim()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            roots.push(home.join("local-aide").join("cluster-workspace").join("models"));
+            roots.push(home.join("local-aide").join("models"));
+        }
+        #[cfg(windows)]
+        for drive in ["D:\\models", "C:\\models", "E:\\models", "F:\\models"] {
+            let p = std::path::PathBuf::from(drive);
+            if p.is_dir() {
+                roots.push(p);
+            }
+        }
+        fn find_recursive(dir: &Path, target: &str, depth: u8) -> Option<std::path::PathBuf> {
+            if depth == 0 || !dir.is_dir() {
+                return None;
+            }
+            let Ok(rd) = std::fs::read_dir(dir) else {
+                return None;
+            };
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_file() {
+                    if p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case(target))
+                    {
+                        return Some(p);
+                    }
+                } else if p.is_dir() {
+                    if let Some(found) = find_recursive(&p, target, depth - 1) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        for root in roots {
+            if let Some(found) = find_recursive(&root, fname, 4) {
+                return found;
+            }
+        }
+        direct.to_path_buf()
     }
 
     fn build_budget(&self, plan: &LoadPlanRequest) -> HardwareBudgetSpec {
@@ -118,6 +197,26 @@ impl StageExecutor for DynamicEngineStageExecutor {
             ));
         }
 
+        // Fast path: reuse already-loaded identical stage on reconnect (0 ms reload).
+        let req_key = (plan.stage_id, plan.layer_start, plan.layer_end, plan.contract_digest);
+        if *self.loaded_key.lock().unwrap_or_else(|e| e.into_inner()) == Some(req_key) {
+            if let Some(exec) = self.inner.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                let eng = &exec.engine;
+                return Ok(LoadPlanResponse {
+                    stage_id: plan.stage_id,
+                    layer_start: plan.layer_start,
+                    layer_end: plan.layer_end,
+                    hidden_dim: eng.plan.hyper.stream_width() as u32,
+                    vocab_size: eng.plan.hyper.vocab_size as u32,
+                    arch_name: eng.plan.hyper.raw_arch_name.clone(),
+                    device_name: exec.device_name(),
+                    ready: true,
+                    contract_digest: eng.contract_digest(),
+                });
+            }
+        }
+
+        let resolved_model_path = Self::resolve_local_model_path(&plan.model_path);
         let budget = self.build_budget(plan);
         let stage_range = if plan.layer_end > plan.layer_start {
             Some(plan.layer_start as usize..plan.layer_end as usize)
@@ -125,7 +224,7 @@ impl StageExecutor for DynamicEngineStageExecutor {
             None
         };
         let engine = OfloEngine::load_from_gguf_stage_range(
-            Path::new(&plan.model_path),
+            &resolved_model_path,
             &budget,
             &[],
             stage_range,
@@ -133,7 +232,7 @@ impl StageExecutor for DynamicEngineStageExecutor {
             .map_err(|e| {
                 (
                     RpcErrorCode::ExecutionFailed,
-                    format!("failed to load GGUF model '{}': {e}", plan.model_path),
+                    format!("failed to load GGUF model '{}': {e}", resolved_model_path.display()),
                 )
             })?;
 
@@ -173,6 +272,7 @@ impl StageExecutor for DynamicEngineStageExecutor {
             contract_digest: local_digest,
         };
         *self.inner.lock().unwrap_or_else(|e| e.into_inner()) = Some(exec);
+        *self.loaded_key.lock().unwrap_or_else(|e| e.into_inner()) = Some(req_key);
         Ok(resp)
     }
 

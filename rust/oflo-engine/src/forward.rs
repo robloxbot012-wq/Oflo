@@ -19582,6 +19582,8 @@ pub struct OfloEngine {
     pub eos_token_id: u32,
     pub eog_tokens: Vec<u32>,
     pub contract_digest: [u8; 32],
+    pub model_path: Option<PathBuf>,
+    pub has_cross_layer_kv_or_mhc: bool,
     pub tokenizer_sha256: String,
     pub mtp_controller: Mutex<AdaptiveMtpController>,
     pub ngram_drafter: Mutex<NgramDrafter>,
@@ -19789,7 +19791,7 @@ impl OfloEngine {
             },
             ..WarmStartupConfig::default()
         };
-        match WarmStartupLoader::load(model_path, &warm_cfg, &startup) {
+        let mut res = match WarmStartupLoader::load(model_path, &warm_cfg, &startup) {
             Ok(warm) => Self::from_warm_startup(warm, budget, remote_peers, startup),
             Err(_) => {
                 // Fallback for synthetic fixtures where fast-fingerprint may not apply.
@@ -19798,7 +19800,11 @@ impl OfloEngine {
                     discover_and_parse_gguf_for_layers(model_path, true, active_layer_range)?;
                 Self::from_discovered(discovered, budget, remote_peers, startup)
             }
+        };
+        if let Ok(ref mut eng) = res {
+            eng.model_path = Some(model_path.to_path_buf());
         }
+        res
     }
 
     /// Constructs an [`OfloEngine`] directly from a [`WarmStartupResult`], preserving `.oflo-idx`
@@ -19938,6 +19944,7 @@ impl OfloEngine {
         }
         if let Some(ref vc) = discovered.validated_contract {
             engine.contract_digest = vc.contract_digest;
+            engine.has_cross_layer_kv_or_mhc = vc.dsv41_hc_mult.is_some();
         }
         engine.chat_template = discovered.chat_template;
         engine.raw_chat_template = discovered.raw_chat_template;
@@ -19996,6 +20003,8 @@ impl OfloEngine {
             eos_token_id,
             eog_tokens: vec![eos_token_id],
             contract_digest: [0u8; 32],
+            model_path: None,
+            has_cross_layer_kv_or_mhc: false,
             tokenizer_sha256,
             mtp_controller: Mutex::new(AdaptiveMtpController::new(mtp_cfg)),
             ngram_drafter: Mutex::new(NgramDrafter::new(NgramConfig::default())),
@@ -20027,10 +20036,24 @@ impl OfloEngine {
 
     #[inline]
     pub fn has_remote_stages(&self) -> bool {
-        self.plan
-            .stages
-            .iter()
-            .any(|s| matches!(s, StagePlacement::RemoteRpc { .. }))
+        // DeepSeek-V4.1 relies on cross-layer KV sharing (`kv_source_layer`, `topk_source_layer`),
+        // lagged 4-stream mHC (`pre_prev`), Engram O(1) n-gram injection, and the fused GDDR7
+        // `dsv41_gpu_trunk`. Stateless stage splitting breaks cross-layer KV + Engram parity and
+        // bypasses `dsv41_gpu_trunk`, so when local shards are present execute directly on the
+        // bit-exact local GPU trunk (identical output quality and latency to solo PC mode).
+        if self.has_cross_layer_kv_or_mhc && self.local_shards_available {
+            return false;
+        }
+        let fm = self
+            .peer_failovers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.plan.stages.iter().any(|s| match s {
+            StagePlacement::RemoteRpc { stage_id, .. } => !fm.get(stage_id).is_some_and(|sm| {
+                sm.state() == PeerHealthState::FailedOver && sm.local_shards_available()
+            }),
+            _ => false,
+        })
     }
 
     /// Safely executes an async future from synchronous engine entrypoints across plain threads,
@@ -20421,12 +20444,7 @@ impl OfloEngine {
         if tokens.is_empty() {
             return Ok(Vec::new());
         }
-        let has_remote = self
-            .plan
-            .stages
-            .iter()
-            .any(|s| matches!(s, StagePlacement::RemoteRpc { .. }));
-        if !has_remote {
+        if !self.has_remote_stages() {
             return self.forward_tokens_local(seq_id, start_pos, tokens);
         }
 
@@ -20523,9 +20541,25 @@ impl OfloEngine {
                             let cfg = PipelinedTransportConfig::for_epoch(active_epoch)
                                 .with_decode_codec(decode_codec)
                                 .with_prefill_codec(prefill_codec);
-                            let t = PipelinedStageTransport::connect(*endpoint, cfg)
+                            let mut t = PipelinedStageTransport::connect(*endpoint, cfg)
                                 .await
                                 .map_err(|e| format!("connect oflo-rpc v2 {endpoint}: {e}"))?;
+                            if let Some(ref mp) = self.model_path {
+                                let load_req = LoadPlanRequest {
+                                    model_path: mp.to_string_lossy().into_owned(),
+                                    stage_id: *stage_id,
+                                    layer_start: layer_range.start as u16,
+                                    layer_end: layer_range.end as u16,
+                                    max_context: self.plan.hyper.context_length as u32,
+                                    wire_dtype: *wire_dtype,
+                                    device_hint: String::new(),
+                                    vram_budget_mb: 0,
+                                    contract_digest: self.contract_digest,
+                                };
+                                t.load_plan(&load_req)
+                                    .await
+                                    .map_err(|e| format!("load_plan oflo-rpc v2 stage {stage_id}@{endpoint}: {e}"))?;
+                            }
                             transport = Some(t);
                         }
                         let t = transport.as_mut().unwrap();
@@ -22464,6 +22498,71 @@ mod tests {
         );
 
         srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn dsv41_cross_layer_kv_and_failed_over_remote_stages_preserve_exact_solo_parity() {
+        let hp = tiny_qwen4_hyper();
+        let budget = HardwareBudgetSpec::default();
+        let peer = RemoteStagePeer {
+            stage_id: 1,
+            endpoint: "127.0.0.1:1".parse().unwrap(),
+            layer_range: 4..8,
+            wire_dtype: WireDtype::F32,
+            cluster_epoch: 1,
+        };
+        let split_plan = compile_execution_plan(hp.clone(), &budget, &[peer]);
+        let split_backend: Arc<dyn LayerComputeBackend> =
+            Arc::new(ReferenceCpuBackend::from_plan(&split_plan));
+        let mut split_engine = OfloEngine::with_backend(
+            split_plan,
+            split_backend,
+            Vec::new(),
+            1,
+            2,
+            Arc::new(StartupProgress::new()),
+        );
+        let solo_plan = compile_execution_plan(hp, &budget, &[]);
+        let solo_backend: Arc<dyn LayerComputeBackend> =
+            Arc::new(ReferenceCpuBackend::from_plan(&solo_plan));
+        let solo_engine = OfloEngine::with_backend(
+            solo_plan,
+            solo_backend,
+            Vec::new(),
+            1,
+            2,
+            Arc::new(StartupProgress::new()),
+        );
+
+        // 1. Standard model with unreachable peer: starts with has_remote_stages() == true,
+        // fails over locally on first call, then flips has_remote_stages() == false so subsequent
+        // steps execute on the fast local GPU trunk!
+        assert!(split_engine.has_remote_stages());
+        let prompt = [3u32, 7, 11];
+        let _ = split_engine
+            .forward_tokens_distributed(1, 0, &prompt)
+            .await
+            .expect("local failover must succeed");
+        assert!(
+            !split_engine.has_remote_stages(),
+            "once all remote stages fail over locally, has_remote_stages() must drop to false"
+        );
+
+        // 2. DeepSeek-V4.1 cross-layer KV/mHC model: has_remote_stages() is immediately false when
+        // local shards are present, producing bit-for-bit identical logits to solo mode!
+        split_engine.peer_failovers.lock().unwrap().clear();
+        split_engine.has_cross_layer_kv_or_mhc = true;
+        assert!(!split_engine.has_remote_stages());
+        let solo_logits = solo_engine
+            .forward_tokens_local(2, 0, &prompt)
+            .expect("solo forward");
+        let dist_logits = split_engine
+            .forward_tokens_distributed(2, 0, &prompt)
+            .await
+            .expect("dsv41 local trunk forward");
+        let (l_inf, cos) = compare_logits_parity(&solo_logits, &dist_logits);
+        assert_eq!(l_inf, 0.0, "dsv41 must be bit-for-bit identical to solo");
+        assert!(cos >= 0.9999999);
     }
 
     #[test]

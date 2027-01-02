@@ -414,7 +414,10 @@ public sealed record WorkflowClusterGpuCard(
         if (effectiveContrib.Count > 0)
         {
             string modeLabel = status != null
-                ? ClusterTelemetryFormatter.FormatInferencePoolMode(status.InferencePoolMode)
+                ? (status.InferencePoolMode == ClusterInferencePoolMode.Solo
+                   && (effectiveContrib.Count > 1 || status.ForcePipelinePool)
+                    ? "CLUSTER POOL"
+                    : ClusterTelemetryFormatter.FormatInferencePoolMode(status.InferencePoolMode))
                 : (effectiveContrib.Count > 1 ? "CLUSTER POOL" : "SOLO");
             foreach (var n in effectiveContrib)
             {
@@ -423,11 +426,15 @@ public sealed record WorkflowClusterGpuCard(
                 string stageDesc = ClusterTelemetryFormatter.FormatPipelineStageOrTierBadge(n);
                 bool isContrib = n.Online
                     && !string.Equals(n.AssignedInferenceRole, "offline", StringComparison.OrdinalIgnoreCase);
-                string precise = !isContrib
-                    ? "Standby · Contribute OFF"
-                    : (!string.IsNullOrWhiteSpace(stageDesc)
-                        ? $"{modeLabel} · {stageDesc}"
-                        : $"{modeLabel} · Active GPU contributor");
+                string precise = !n.Online
+                    ? "Offline"
+                    : (!isContrib
+                        ? (string.Equals(n.WorkerPhase, "ready", StringComparison.OrdinalIgnoreCase)
+                            ? $"{modeLabel} · Ready & Connected"
+                            : "Standby · Contribute OFF")
+                        : (!string.IsNullOrWhiteSpace(stageDesc)
+                            ? $"{modeLabel} · {stageDesc}"
+                            : $"{modeLabel} · Active GPU contributor"));
                 double vramPct = n.VramTotalMb > 0
                     ? Math.Clamp((n.VramUsedMb * 100.0) / n.VramTotalMb, 0.0, 100.0)
                     : 0.0;

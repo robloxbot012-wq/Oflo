@@ -1251,20 +1251,26 @@ fn collect_engine_search_dirs(workspace_root: &Path, engine_dir: &Path) -> Vec<P
         dirs_to_search.push(engine_dir.to_path_buf());
         dirs_to_search.push(engine_dir.join("bin"));
     }
-    // 2.5) <RepoRoot>/local-aide/llama-cpp (where install-dependencies.ps1 places llama.cpp)
+    // 2.5) Sibling dir of running binary (where unified Oflo.exe extracts oflo-rpc/oflo-engine)
+    // and <RepoRoot>/rust/bin + <RepoRoot>/local-aide/llama-cpp
     if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            dirs_to_search.push(exe_dir.to_path_buf());
+        }
         if let Some(repo_root) = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
+            dirs_to_search.push(repo_root.join("rust").join("bin"));
             let repo_llama = repo_root.join("local-aide").join("llama-cpp");
             dirs_to_search.push(repo_llama.clone());
             dirs_to_search.push(repo_llama.join("bin"));
         }
     }
-    // 3) %USERPROFILE%/local-aide/engine/strata, %USERPROFILE%/local-aide/engine, and llama-cpp
+    // 3) %USERPROFILE%/local-aide/bin (unified Oflo.exe extraction dir), engine/strata, engine, and llama-cpp
     let user_profile = std::env::var_os("USERPROFILE")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(dirs::home_dir);
     if let Some(home) = user_profile {
+        dirs_to_search.push(home.join("local-aide").join("bin"));
         let local_aide_engine = home.join("local-aide").join("engine");
         dirs_to_search.push(local_aide_engine.join("strata"));
         dirs_to_search.push(local_aide_engine.join("strata").join("bin"));
@@ -1274,12 +1280,13 @@ fn collect_engine_search_dirs(workspace_root: &Path, engine_dir: &Path) -> Vec<P
         dirs_to_search.push(local_aide_llama.clone());
         dirs_to_search.push(local_aide_llama.join("bin"));
     }
-    // 4) %LOCALAPPDATA%/llama.cpp and %LOCALAPPDATA%/Programs/llama.cpp
+    // 4) %LOCALAPPDATA%/Oflo/bin and legacy llama.cpp dirs
     let local_app_data = std::env::var_os("LOCALAPPDATA")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(dirs::data_local_dir);
     if let Some(local_app) = local_app_data {
+        dirs_to_search.push(local_app.join("Oflo").join("bin"));
         dirs_to_search.push(local_app.join("llama.cpp"));
         dirs_to_search.push(local_app.join("Programs").join("llama.cpp"));
     }
@@ -3430,6 +3437,7 @@ impl WorkerAgent {
                 .await
             }
             WorkUnitSpec::SlotWorker {
+                model_tag,
                 model_digest,
                 slot_guard_port,
                 local_llama_port,
@@ -3442,6 +3450,7 @@ impl WorkerAgent {
             } => {
                 self.start_slot_worker_unit(
                     &cfg,
+                    model_tag,
                     model_digest,
                     *slot_guard_port,
                     *local_llama_port,
@@ -3768,7 +3777,7 @@ impl WorkerAgent {
 
     #[allow(clippy::too_many_arguments)]
     async fn start_slot_worker_unit(
-        &self, cfg: &WorkerAgentConfig, model_digest: &str, slot_guard_port: u16,
+        &self, cfg: &WorkerAgentConfig, model_tag: &str, model_digest: &str, slot_guard_port: u16,
         local_llama_port: u16, parallel_slots: u32, ctx_size: u32, gpu_layers: i32,
         coordinator_ip: &str, kv_cache_type: &str, ttl: Duration,
     ) -> bool {
@@ -3785,7 +3794,25 @@ impl WorkerAgent {
             return false;
         };
         let model_dir = self.model_cache.digest_dir(model_digest);
-        let Some(model_path) = stage_gguf_shards_for_worker(&model_dir) else {
+        let local_gguf_fallback = || -> Option<PathBuf> {
+            let store = crate::config::OfloConfigStore::new(cfg.state_dir.clone(), None);
+            let local_cfg = store.load();
+            if !model_tag.trim().is_empty()
+                && local_cfg.active_model.tag.eq_ignore_ascii_case(model_tag.trim())
+            {
+                if let Some(first) = local_cfg
+                    .active_model
+                    .gguf_paths
+                    .iter()
+                    .map(PathBuf::from)
+                    .find(|p| p.is_file())
+                {
+                    return Some(first);
+                }
+            }
+            None
+        };
+        let Some(model_path) = stage_gguf_shards_for_worker(&model_dir).or_else(local_gguf_fallback) else {
             self.set_phase(WorkerPhase::SyncingModel, Some(format!("Waiting for cached GGUF for digest '{model_digest}'")));
             return false;
         };

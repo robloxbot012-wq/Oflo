@@ -273,13 +273,18 @@ public partial class LocalInferenceView : UserControl
         if (!string.IsNullOrWhiteSpace(node.AssignedInferenceRole))
         {
             string raw = ClusterTelemetryFormatter.FormatInferenceRoleBadge(node.AssignedInferenceRole);
-            if (!string.IsNullOrWhiteSpace(raw))
+            if (!string.IsNullOrWhiteSpace(raw)
+                && !(node.Online && raw.Equals("OFFLINE", StringComparison.OrdinalIgnoreCase)))
             {
                 return raw.ToUpperInvariant() switch
                 {
                     "MAIN" => "Main",
+                    "PRIMARY" => "Primary",
                     "BACKBONE" => "Backbone",
+                    "RPC BACKEND" => "RPC Pool",
+                    "SLOT WORKER" => "Slot Pool",
                     "DRAFT" => "Draft",
+                    "DRAFT HELPER" => "Draft",
                     "HELPER" => "Helper",
                     "SOLO" => "Solo",
                     _ => raw.Length > 1 ? char.ToUpperInvariant(raw[0]) + raw[1..].ToLowerInvariant() : raw

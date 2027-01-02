@@ -1830,7 +1830,7 @@ fn five_pc_mixed_link_matrix_achieves_positive_scaling_with_zero_wifi_latency_re
     };
 
     // Scenario A: 5 PCs — 1 Big Server + 1 Direct Ethernet + 2 LAN Switches (2 subnets) + 1 small Wi-Fi Laptop
-    // Running oversized DeepSeek-V4.1 MoE (56 GB): wired peers relieve VRAM via RpcBackbone, while
+    // Running oversized DeepSeek-V3 MoE (56 GB): wired peers relieve VRAM via RpcBackbone, while
     // the Wi-Fi laptop NEVER gets placed on serial RpcBackbone (zero Wi-Fi RTT penalty) and instead
     // accelerates asynchronously as DraftHelper!
     let mixed_5 = vec![
@@ -1845,8 +1845,8 @@ fn five_pc_mixed_link_matrix_achieves_positive_scaling_with_zero_wifi_latency_re
         "tok",
         &big_server,
         &mixed_5,
-        "deepseek-v4.1-flash:iq1_s",
-        "sha256:dsv41",
+        "deepseek-v3-671b-moe:iq1_s",
+        "sha256:dsv3",
         56_000,
         4_096,
         4,

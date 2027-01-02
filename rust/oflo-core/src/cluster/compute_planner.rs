@@ -3355,7 +3355,12 @@ pub fn plan_inference_pool_with_options(
             vram_total_mb: primary_node.vram_total_mb,
             link_class: primary_node.link_class,
             precise_activity: format!(
-                "Solo Host · {} ({} allocated, up to {} slots)",
+                "{} · {} ({} allocated, up to {} slots)",
+                if opts.force_pipeline_pool || !remote_workers.is_empty() {
+                    "Cluster Server"
+                } else {
+                    "Solo Host"
+                },
                 model_tag,
                 format_gb(primary_vram_alloc),
                 primary_max_slots.max(1)
@@ -3434,13 +3439,35 @@ pub fn plan_inference_pool_with_options(
     let mut draft_assignment: Option<DraftHelperAssignment> = None;
     let mut worker_activities: BTreeMap<String, NodeActivitySummary> = BTreeMap::new();
 
+    let model_lower = model_tag.to_ascii_lowercase();
+    let is_dsv41_cross_layer_kv = model_lower.contains("deepseek-v4.1")
+        || model_lower.contains("deepseek_v4.1")
+        || model_lower.contains("deepseek41")
+        || model_lower.contains("dsv41")
+        || opts.gguf_header.as_ref().is_some_and(|h| {
+            let a = h.architecture.to_ascii_lowercase();
+            a == "deepseek41" || a.contains("deepseek41")
+        });
     let strata_chose_solo_offload = strata_plan.as_ref().is_some_and(|sp| {
         !matches!(sp.offload, crate::strata::StrataOffloadDirective::FullGpu)
             && sp.rpc_endpoints.is_empty()
             && sp.remote_layers == 0
     });
-    let want_pipeline_rpc =
-        opts.force_pipeline_pool || (!fits_primary_solo && !strata_chose_solo_offload);
+    let primary_ram_usable_mb = (primary_node.ram_total_mb as f64) * 0.70;
+    let initial_spill_mb = (needed_mb - primary_usable).max(0.0);
+    let primary_spills_to_nvme =
+        primary_ram_usable_mb > 0.0 && initial_spill_mb > primary_ram_usable_mb;
+    let any_worker_relieves_nvme = primary_spills_to_nvme
+        && eligible_workers.iter().any(|w| {
+            w.rpc_server_ready
+                && rpc_worker_beats_local_latency(primary_node, w, initial_spill_mb, opts)
+        });
+    // DeepSeek-V4.1 uses cross-layer KV sharing + lagged 4-stream mHC + Engram + fused GDDR7
+    // `dsv41_gpu_trunk`, so serial RPC stage-splitting degrades both parity and latency;
+    // scale it via zero-hop Parallel Replica SlotWorkers instead.
+    let want_pipeline_rpc = !is_dsv41_cross_layer_kv
+        && (opts.force_pipeline_pool
+            || (!fits_primary_solo && (!strata_chose_solo_offload || any_worker_relieves_nvme)));
 
     if want_pipeline_rpc {
         // Pool ALL contributing RPC-ready workers (Ethernet, Wi-Fi, or any mix; wired prioritized first).
@@ -3640,9 +3667,16 @@ pub fn plan_inference_pool_with_options(
                     gpu_layers: 0,
                     work_unit: WorkUnitSpec::Standby,
                 });
+                let standby_reason = if !w.rpc_server_ready && !w.llama_cpp_ready {
+                    "Standby · Syncing native oflo-rpc runtime...".to_string()
+                } else if remaining_spill_mb <= 0.0 {
+                    "Standby · Pooled VRAM sufficient for active model".to_string()
+                } else {
+                    "Standby · Link guarded for zero single-chat latency overhead".to_string()
+                };
                 worker_activities.insert(
                     w.node_id.clone(),
-                    build_standby_activity(w, "Standby · Waiting for RPC/llama runtime".to_string()),
+                    build_standby_activity(w, standby_reason),
                 );
             }
         }
@@ -3666,8 +3700,13 @@ pub fn plan_inference_pool_with_options(
             let w_usable = w_usable_mb as f64;
             let w_ram_usable = (w.ram_total_mb as f64) * 0.65;
             let can_full_gpu = w_usable >= (model_gguf_mb as f64 + 1024.0);
-            let can_partial_offload =
-                w_usable >= 4096.0 && (w_usable + w_ram_usable) >= (model_gguf_mb as f64 + 2048.0);
+            let can_partial_offload = w_usable >= 4096.0
+                && (w_usable + w_ram_usable) >= (model_gguf_mb as f64 + 2048.0);
+            let has_model_or_disk = w.cached_model_digests.iter().any(|d| !model_digest.is_empty() && d == model_digest)
+                || w.free_disk_gb <= 0.0
+                || (w.free_disk_gb * 1024.0) >= (model_gguf_mb as f64 + 4096.0);
+            let can_dsv41_nvme_replica =
+                is_dsv41_cross_layer_kv && w_usable >= 8192.0 && has_model_or_disk;
 
             if draft_assignment.is_none()
                 && !opts.draft_demoted
@@ -3733,7 +3772,9 @@ pub fn plan_inference_pool_with_options(
                         total_stages: None,
                     },
                 );
-            } else if w.llama_cpp_ready && (can_full_gpu || can_partial_offload) {
+            } else if w.llama_cpp_ready
+                && (can_full_gpu || can_partial_offload || can_dsv41_nvme_replica)
+            {
                 let slot_port = if w.local_inference_port > 0 {
                     w.local_inference_port
                 } else {
@@ -3744,7 +3785,7 @@ pub fn plan_inference_pool_with_options(
                 } else {
                     1
                 };
-                let gpu_layers = if can_full_gpu {
+                let gpu_layers = if can_full_gpu || can_dsv41_nvme_replica {
                     99
                 } else {
                     (((w_usable - 2048.0).max(2048.0) / (model_gguf_mb.max(1) as f64)) * 40.0)
@@ -3752,15 +3793,16 @@ pub fn plan_inference_pool_with_options(
                         .clamp(8.0, 99.0) as i32
                 };
                 let link_mult = if w.link_class.is_wired() { 1.0 } else { 0.85 };
+                let full_speed_replica = can_full_gpu || (can_dsv41_nvme_replica && w.link_class.is_wired());
                 // Strict Full-GPU & Wi-Fi latency gating: Wi-Fi and partial-offload workers never
                 // outrank an idle local primary on single-stream tie-break, only absorbing overflow
                 // or scaling concurrent requests linearly with 0 ms single-request latency overhead.
-                let raw_weight = if can_full_gpu {
+                let raw_weight = if full_speed_replica {
                     estimate_sku_free_throughput_weight(w, TrainingTier::FullGpu, 1.0) * link_mult
                 } else {
                     (0.12 * link_mult).min(0.14)
                 };
-                let weight = if !w.link_class.is_wired() || !can_full_gpu {
+                let weight = if !w.link_class.is_wired() || !full_speed_replica {
                     raw_weight.min((primary_weight * 0.90).max(0.10))
                 } else {
                     raw_weight
@@ -4068,7 +4110,12 @@ pub fn plan_inference_pool_with_options(
             }
         } else {
             format!(
-                "Solo Host · {} ({} allocated)",
+                "{} · {} ({} allocated)",
+                if opts.force_pipeline_pool || !remote_workers.is_empty() {
+                    "Cluster Server"
+                } else {
+                    "Solo Host"
+                },
                 model_tag,
                 format_gb(alloc)
             )

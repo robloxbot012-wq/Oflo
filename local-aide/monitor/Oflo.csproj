@@ -8,10 +8,10 @@
     <ImplicitUsings>disable</ImplicitUsings>
     <AssemblyName>Oflo</AssemblyName>
     <RootNamespace>LocalAideMonitor</RootNamespace>
-    <Version>8.9.5</Version>
-    <AssemblyVersion>8.9.5.0</AssemblyVersion>
-    <FileVersion>8.9.5.0</FileVersion>
-    <InformationalVersion>8.9.5</InformationalVersion>
+    <Version>8.9.6</Version>
+    <AssemblyVersion>8.9.6.0</AssemblyVersion>
+    <FileVersion>8.9.6.0</FileVersion>
+    <InformationalVersion>8.9.6</InformationalVersion>
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
     <TieredPGO>true</TieredPGO>
     <TieredCompilation>true</TieredCompilation>
