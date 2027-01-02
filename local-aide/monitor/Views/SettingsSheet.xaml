@@ -241,7 +241,7 @@
                                             <DockPanel Margin="0,0,0,10">
                                                 <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
                                                     <TextBlock x:Name="AppVersionBadgeText"
-                                                               Text="v8.9.2"
+                                                               Text="v8.9.3"
                                                                Style="{DynamicResource TypeMonoCaption}"
                                                                Foreground="{DynamicResource TextSecondary}"
                                                                VerticalAlignment="Center"

@@ -126,6 +126,25 @@ public partial class App : System.Windows.Application
 
     private async Task RunStartupCoreAsync(StartupEventArgs e, string bootStateDir)
     {
+        // Multi-call single-EXE CLI dispatch (`Oflo.exe engine ...`, `Oflo.exe mcp ...`, etc.)
+        int? cliExitCode = BundledBinariesService.TryRunCliSubcommand(e.Args);
+        if (cliExitCode.HasValue)
+        {
+            Environment.Exit(cliExitCode.Value);
+            return;
+        }
+
+        // Ensure all 7 merged native Rust binaries are extracted/up-to-date in `~/local-aide/bin`
+        // (< 1 ms warm-boot fast path via manifest stamp) before any daemon/service probes them.
+        try
+        {
+            BundledBinariesService.EnsureExtracted();
+        }
+        catch (Exception ex)
+        {
+            Trace.WriteLine($"[App] BundledBinariesService.EnsureExtracted warning: {ex.Message}");
+        }
+
         string? captureDir = ParseArgValue(e.Args, "--capture-ui");
         bool isSelfTest = e.Args.Any(a => a.Equals("--self-test", StringComparison.OrdinalIgnoreCase));
         bool isVerifyUpdate = e.Args.Any(a => a.Equals("--verify-update", StringComparison.OrdinalIgnoreCase));

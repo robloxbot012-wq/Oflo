@@ -151,6 +151,14 @@ public static class DependencySetupService
             }
         }
 
+        // `oflo-engine.exe` embeds all 22 SM_120 CUDA fatbins directly inside the binary
+        // (`oflo-cuda/build.rs` `EMBEDDED_UNIFIED_FATBIN`), so external `fatbins/` files are
+        // optional whenever the unified single-file `Oflo.exe` runtime is installed.
+        if (!hasFatbins && hasEngine && BundledBinariesService.HasEmbeddedBinaries())
+        {
+            hasFatbins = true;
+        }
+
         return hasEngine && hasRpc && hasRouter && hasMcp && hasFatbins;
     }
 

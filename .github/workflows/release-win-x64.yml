@@ -68,6 +68,7 @@ jobs:
           $tag = if ("${{ inputs.tag }}") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
           $isPre = $tag -match '-'
           $args = @('release', 'create', $tag,
+            '.\dist-stage\Oflo.exe',
             '.\release-out\offload-win-x64.zip',
             '.\release-out\SHA256SUMS.txt',
             '.\release-out\install-dependencies.ps1',
@@ -76,6 +77,6 @@ jobs:
           if ($isPre) { $args += '--prerelease' } else { $args += '--latest' }
           gh @args
           if ($LASTEXITCODE -ne 0) {
-            gh release upload $tag .\release-out\offload-win-x64.zip .\release-out\SHA256SUMS.txt .\release-out\install-dependencies.ps1 --clobber
+            gh release upload $tag .\dist-stage\Oflo.exe .\release-out\offload-win-x64.zip .\release-out\SHA256SUMS.txt .\release-out\install-dependencies.ps1 --clobber
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

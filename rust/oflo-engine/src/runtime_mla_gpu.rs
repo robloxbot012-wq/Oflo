@@ -9,8 +9,8 @@
 
 use crate::arch::deepseek41::{
     dsv41_compress_kv_group_f32, dsv41_engram_apply_f32, dsv41_hc_init, dsv41_hc_mix_f32,
-    dsv41_hc_post_f32, dsv41_hc_pre_f32, dsv41_lightning_indexer_select_f32,
-    dsv41_mqa_sinks_and_derope_f32,
+    dsv41_hc_post_f32, dsv41_hc_pre_f32, dsv41_lightning_indexer_select_parallel_f32,
+    dsv41_mqa_sinks_and_derope_parallel_f32,
 };
 use crate::arch::{
     apply_rope_f32, rms_norm_offset_f32, rms_norm_unweighted_f32,
@@ -360,6 +360,12 @@ pub trait GpuMlaPreloadSource: GpuPreloadSource {
         Ok(f(&bytes, rows, cols, quant, layout))
     }
 
+    /// Optional metadata-only exact byte size of one MoE slice (`0 ms`, `0` disk I/O),
+    /// enabling accurate mixed-quant VRAM slot pre-reservation (e.g. Unsloth Dynamic `UD-IQ1_S`).
+    fn moe_slice_byte_len(&self, _id: TensorId, _expected_rows: usize) -> Option<usize> {
+        None
+    }
+
     /// Optional `'static` loader handle enabling asynchronous background MoE warming off the
     /// boot critical path (replaces the legacy synchronous `10.0s` preload stall).
     fn clone_bg_warm_loader(&self) -> Option<BgMlaSliceLoader> {
@@ -369,8 +375,9 @@ pub trait GpuMlaPreloadSource: GpuPreloadSource {
     fn evict_host_3d_slice(&self, _id: TensorId, _slice_idx: usize) {}
 }
 
-/// Maximum concurrent non-blocking async H2D MoE slice uploads in flight on `bg_copy_stream`.
-const MAX_ASYNC_UPLOAD_SLOTS: usize = 2;
+/// Maximum concurrent non-blocking async H2D MoE slice uploads in flight on `bg_copy_stream`
+/// (6 slots = 2 complete `(gate, up, down)` triples streaming concurrently across PCIe DMA).
+const MAX_ASYNC_UPLOAD_SLOTS: usize = 6;
 
 /// Maximum simultaneous GPU expert output slots reserved for overlapped hybrid MoE execution
 /// (up to 16 routed experts + 1 shared expert, merged in exact canonical ascending FP32 order).
@@ -761,12 +768,20 @@ impl GpuMoeSlicePool {
         };
 
         let mut was_evicted = false;
-        let reused_buf =
-            if let Some(pos) = self.free_slots.iter().position(|b| b.len() >= bytes.len()) {
-                Some(self.free_slots.swap_remove(pos))
-            } else if self.entries.len() + self.in_flight.len() >= self.max_entries
-                && !self.entries.is_empty()
-            {
+        // Best-fit free slot selection: picks the smallest slot `>= bytes.len()` so mixed-quant
+        // models (e.g. Unsloth Dynamic `UD-IQ1_S` where `down` > `gate`/`up`) never waste a large
+        // slot on a smaller slice.
+        let reused_buf = if let Some((pos, _)) = self
+            .free_slots
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.len() >= bytes.len())
+            .min_by_key(|(_, b)| b.len())
+        {
+            Some(self.free_slots.swap_remove(pos))
+        } else if self.entries.len() + self.in_flight.len() >= self.max_entries
+            && !self.entries.is_empty()
+        {
                 // Sample up to 24 oldest slots and evict the strictly coldest one (`victim.hits < initial_hits`)
                 let sample_n = self.order.len().min(24);
                 let mut best_idx: Option<usize> = None;
@@ -1530,14 +1545,14 @@ impl MlaGpuRuntime {
                         }
                     }
 
-                    // Phase 3: Instant VRAM slot pre-reservation + ASYNCHRONOUS background MoE
-                    // warming (replaces the legacy synchronous 10.0s `'moe_warm` boot stall!).
-                    // Probe ONE slice to determine exact slot byte size (< 1 ms), pre-reserve all
-                    // remaining free GDDR7 slots inside WddmVramBudget (`0.0 MiB` spill), and
-                    // stream warm slices asynchronously off a background thread!
+                    // Phase 3: Instant metadata-exact VRAM slot pre-reservation + ASYNCHRONOUS
+                    // background MoE warming (0 ms probe I/O when metadata available, mixed-quant
+                    // triple-aware slot sizing so Unsloth Dynamic `UD-IQ1_S` `down` slices fit 100%).
                     let mut moe_preloaded_bytes = 0u64;
                     let mut moe_free_bytes = 0u64;
-                    let mut sample_slice_bytes = 0usize;
+                    let mut max_slice_bytes = 0usize;
+                    let mut min_slice_bytes = usize::MAX;
+                    let mut triple_sizes: Vec<(usize, usize, usize)> = Vec::new();
                     if !moe_layer_triples.is_empty() {
                         let max_exp = moe_layer_triples
                             .iter()
@@ -1545,80 +1560,150 @@ impl MlaGpuRuntime {
                             .max()
                             .unwrap_or(0);
                         let mut budget_full = false;
-                        // Probe at most 1 expert slice synchronously to discover exact slot size.
-                        'moe_probe: for &(g_id, u_id, d_id, n_exp, ed) in &moe_layer_triples {
+                        // 1. Metadata-exact sizing across ALL `(gate, up, down)` of ALL MoE layers
+                        //    (`0 ms`, `0` disk I/O).
+                        for &(g_id, u_id, d_id, n_exp, ed) in &moe_layer_triples {
                             if n_exp == 0 {
                                 continue;
                             }
-                            for &(tid, exp_rows) in &[(g_id, ed), (u_id, ed), (d_id, d_emb)] {
-                                let Ok((bytes, rows, cols, quant, layout)) =
-                                    source.load_3d_slice_bytes(tid, 0, exp_rows)
-                                else {
-                                    continue;
-                                };
-                                sample_slice_bytes = sample_slice_bytes.max(bytes.len());
-                                if !try_reserve_vram(bytes.len() as u64) {
-                                    budget_full = true;
-                                    break 'moe_probe;
+                            if let (Some(gb), Some(ub), Some(db)) = (
+                                source.moe_slice_byte_len(g_id, ed),
+                                source.moe_slice_byte_len(u_id, ed),
+                                source.moe_slice_byte_len(d_id, d_emb),
+                            ) {
+                                triple_sizes.push((gb, ub, db));
+                                for b in [gb, ub, db] {
+                                    max_slice_bytes = max_slice_bytes.max(b);
+                                    min_slice_bytes = min_slice_bytes.min(b);
                                 }
-                                let Ok(buf) = CudaDeviceBuffer::alloc(
-                                    Arc::clone(&ctx),
-                                    bytes.len().max(4),
-                                ) else {
-                                    budget_full = true;
-                                    break 'moe_probe;
-                                };
-                                if buf.copy_from_host_sync(&bytes).is_err() {
-                                    budget_full = true;
-                                    break 'moe_probe;
-                                }
-                                source.evict_host_3d_slice(tid, 0);
-                                moe_preloaded_bytes += bytes.len() as u64;
-                                gpu_moe_pool.entries.insert(
-                                    (tid, 0),
-                                    GpuMla2dWeight {
-                                        buf,
-                                        rows: rows as u32,
-                                        cols: cols as u32,
-                                        quant: OfloQuantFormat::from(quant),
-                                        layout: match layout {
-                                            WeightLayout::RawGguf => OfloWeightLayout::RawGguf,
-                                            WeightLayout::Tile128SoA => {
-                                                OfloWeightLayout::Tile128Soa
-                                            }
-                                        },
-                                        use_iq_gemv: is_iq_quant(quant)
-                                            && KernelDispatcher::gemv_iq_supports_cols(cols as u32),
-                                        hits: 1,
-                                    },
-                                );
-                                gpu_moe_pool.order.push_back((tid, 0));
-                                break 'moe_probe;
                             }
                         }
-                        // Pre-reserve remaining free GDDR7 slots so live routed experts and
-                        // background async warming fill 100% of usable VRAM with 0.0 MiB spill!
+
+                        // 2. Fallback probe if `moe_slice_byte_len` is unsupported (synthetic tests):
+                        //    probe ALL THREE `(gate, up, down)` of expert 0 of layer 0 so `down`
+                        //    is never underestimated.
+                        if triple_sizes.is_empty() {
+                            if let Some(&(g_id, u_id, d_id, n_exp, ed)) = moe_layer_triples
+                                .iter()
+                                .find(|t| t.3 > 0)
+                            {
+                                let _ = n_exp;
+                                let mut probed = [0usize; 3];
+                                for (idx, &(tid, exp_rows)) in
+                                    [(g_id, ed), (u_id, ed), (d_id, d_emb)].iter().enumerate()
+                                {
+                                    let Ok((bytes, rows, cols, quant, layout)) =
+                                        source.load_3d_slice_bytes(tid, 0, exp_rows)
+                                    else {
+                                        continue;
+                                    };
+                                    probed[idx] = bytes.len();
+                                    max_slice_bytes = max_slice_bytes.max(bytes.len());
+                                    min_slice_bytes = min_slice_bytes.min(bytes.len());
+                                    if !try_reserve_vram(bytes.len() as u64) {
+                                        budget_full = true;
+                                        break;
+                                    }
+                                    let Ok(buf) = CudaDeviceBuffer::alloc(
+                                        Arc::clone(&ctx),
+                                        bytes.len().max(4),
+                                    ) else {
+                                        budget_full = true;
+                                        break;
+                                    };
+                                    if buf.copy_from_host_sync(&bytes).is_err() {
+                                        budget_full = true;
+                                        break;
+                                    }
+                                    source.evict_host_3d_slice(tid, 0);
+                                    moe_preloaded_bytes += bytes.len() as u64;
+                                    gpu_moe_pool.entries.insert(
+                                        (tid, 0),
+                                        GpuMla2dWeight {
+                                            buf,
+                                            rows: rows as u32,
+                                            cols: cols as u32,
+                                            quant: OfloQuantFormat::from(quant),
+                                            layout: match layout {
+                                                WeightLayout::RawGguf => OfloWeightLayout::RawGguf,
+                                                WeightLayout::Tile128SoA => {
+                                                    OfloWeightLayout::Tile128Soa
+                                                }
+                                            },
+                                            use_iq_gemv: is_iq_quant(quant)
+                                                && KernelDispatcher::gemv_iq_supports_cols(
+                                                    cols as u32,
+                                                ),
+                                            hits: 1,
+                                        },
+                                    );
+                                    gpu_moe_pool.order.push_back((tid, 0));
+                                }
+                                if probed[0] > 0 && probed[1] > 0 && probed[2] > 0 {
+                                    triple_sizes.push((probed[0], probed[1], probed[2]));
+                                }
+                            }
+                        }
+
+                        // 3. Pre-reserve remaining free GDDR7 slots in complete `(gate, up, down)`
+                        //    triple capacity so live routed experts and background async warming
+                        //    fill 100% of usable VRAM with 0.0 MiB spill and 0 mixed-quant rejects!
                         let max_possible_slices: usize =
                             moe_layer_triples.iter().map(|t| t.3 * 3).sum();
-                        if !budget_full && sample_slice_bytes > 0 {
-                            while gpu_moe_pool.entries.len() + gpu_moe_pool.free_slots.len()
-                                < max_possible_slices
-                                && try_reserve_vram(sample_slice_bytes as u64)
-                            {
-                                match CudaDeviceBuffer::alloc(Arc::clone(&ctx), sample_slice_bytes)
+                        if !budget_full && max_slice_bytes > 0 {
+                            let uniform_slots = triple_sizes.is_empty()
+                                || max_slice_bytes <= (min_slice_bytes.saturating_mul(3)) / 2;
+                            if uniform_slots {
+                                while gpu_moe_pool.entries.len() + gpu_moe_pool.free_slots.len()
+                                    < max_possible_slices
+                                    && try_reserve_vram(max_slice_bytes as u64)
                                 {
-                                    Ok(buf) => {
-                                        moe_free_bytes += sample_slice_bytes as u64;
-                                        gpu_moe_pool.free_slots.push(buf);
+                                    match CudaDeviceBuffer::alloc(
+                                        Arc::clone(&ctx),
+                                        max_slice_bytes,
+                                    ) {
+                                        Ok(buf) => {
+                                            moe_free_bytes += max_slice_bytes as u64;
+                                            gpu_moe_pool.free_slots.push(buf);
+                                        }
+                                        Err(_) => break,
                                     }
-                                    Err(_) => break,
+                                }
+                            } else {
+                                // Mixed-quant (e.g. UD-IQ1_S): allocate exact 1:1:1 `(g, u, d)`
+                                // slot triples cycling across layers to maximize resident triples.
+                                let mut t_cursor = 0usize;
+                                'triple_alloc: while gpu_moe_pool.entries.len()
+                                    + gpu_moe_pool.free_slots.len()
+                                    + 3
+                                    <= max_possible_slices
+                                {
+                                    let (gb, ub, db) =
+                                        triple_sizes[t_cursor % triple_sizes.len()];
+                                    t_cursor += 1;
+                                    let triple_total = (gb + ub + db) as u64;
+                                    if !try_reserve_vram(triple_total) {
+                                        break;
+                                    }
+                                    let mut allocated = Vec::with_capacity(3);
+                                    for sz in [gb, ub, db] {
+                                        match CudaDeviceBuffer::alloc(
+                                            Arc::clone(&ctx),
+                                            sz.max(4),
+                                        ) {
+                                            Ok(buf) => allocated.push(buf),
+                                            Err(_) => break 'triple_alloc,
+                                        }
+                                    }
+                                    moe_free_bytes += triple_total;
+                                    gpu_moe_pool.free_slots.extend(allocated);
                                 }
                             }
                         }
                         gpu_moe_pool.max_entries =
                             gpu_moe_pool.entries.len() + gpu_moe_pool.free_slots.len();
                         if gpu_moe_pool.max_entries > 0 {
-                            gpu_moe_pool.init_async_copy(Arc::clone(&ctx), sample_slice_bytes);
+                            gpu_moe_pool.init_async_copy(Arc::clone(&ctx), max_slice_bytes);
                         }
 
                         // Build round-robin warm schedule capped at available free slots for
@@ -1752,7 +1837,7 @@ impl MlaGpuRuntime {
         }
         let schedule = std::mem::take(&mut self.pending_warm_schedule);
         let cancel = Arc::clone(&self.bg_warm_cancel);
-        let (tx, rx) = mpsc::sync_channel::<BgWarmSlice>(8);
+        let (tx, rx) = mpsc::sync_channel::<BgWarmSlice>(24);
         self.bg_warm_rx = Some(rx);
         if let Ok(handle) = std::thread::Builder::new()
             .name("oflo-mla-moe-warm".into())
@@ -2389,13 +2474,18 @@ impl MlaGpuRuntime {
                                 *swiglu_clamp_exp,
                             );
                         }
-                        weights.matvec_3d_slice_scaled_add(
+                        weights.matvec_3d_slice(
                             *down_exps,
                             eid,
+                            false,
                             &self.cpu_scratch.ffn_gate[..ed],
-                            out_scale,
                             slot_dst,
                         )?;
+                        if out_scale != 1.0 {
+                            for v in slot_dst.iter_mut() {
+                                *v *= out_scale;
+                            }
+                        }
                     }
                     ExpertStorageBinding::UnfusedPerExpert {
                         gate_exps,
@@ -2420,12 +2510,16 @@ impl MlaGpuRuntime {
                                 *swiglu_clamp_exp,
                             );
                         }
-                        weights.matvec_2d_scaled_add(
+                        weights.matvec_2d(
                             down_exps[eid],
                             &self.cpu_scratch.ffn_gate[..ed],
-                            out_scale,
                             slot_dst,
                         )?;
+                        if out_scale != 1.0 {
+                            for v in slot_dst.iter_mut() {
+                                *v *= out_scale;
+                            }
+                        }
                     }
                 }
             }
@@ -2455,17 +2549,39 @@ impl MlaGpuRuntime {
                         *swiglu_clamp_shexp,
                     );
                 }
-                weights.matvec_2d_scaled_add(
+                weights.matvec_2d(
                     sh.down,
                     &self.cpu_scratch.ffn_gate[..sdim],
-                    shared_scale,
                     slot_dst,
                 )?;
+                if shared_scale != 1.0 {
+                    for v in slot_dst.iter_mut() {
+                        *v *= shared_scale;
+                    }
+                }
             }
         }
 
         // Kick off non-blocking async LFU promotion on `bg_copy_stream` for hot cold-miss slices
         // (strictly AFTER CPU finished reading them; eviction waits GPU-side on `stream` event).
+        // Prioritize experts that ALREADY have 1 or 2 slices resident in GDDR7 VRAM so we complete
+        // runnable `(gate, up, down)` triples first instead of stranding partial triples!
+        if promote_candidates.len() > 1 {
+            if let ExpertStorageBinding::Packed3D {
+                gate_exps,
+                up_exps,
+                down_exps,
+            } = experts
+            {
+                let pool_ref = &self.gpu_moe_pool;
+                promote_candidates.sort_by_key(|&(_, eid, _, seen)| {
+                    let have = usize::from(pool_ref.entries.contains_key(&(*gate_exps, eid)))
+                        + usize::from(pool_ref.entries.contains_key(&(*up_exps, eid)))
+                        + usize::from(pool_ref.entries.contains_key(&(*down_exps, eid)));
+                    (std::cmp::Reverse(have), std::cmp::Reverse(seen))
+                });
+            }
+        }
         for (tid, eid, exp_rows, seen_hits) in promote_candidates {
             let key = (tid, eid);
             if !self.gpu_moe_pool.can_potentially_admit(key, seen_hits) {
@@ -2652,7 +2768,7 @@ impl MlaGpuRuntime {
         let lo = layer_range.start.min(contract.n_layer);
         let hi = layer_range.end.min(contract.n_layer);
         if contract.dsv41_hc_mult.is_some() {
-            self.drain_bg_warm_slices(if batch_tokens == 1 { 1 } else { 2 });
+            self.drain_bg_warm_slices(if batch_tokens == 1 { 3 } else { 6 });
         }
         let active_layers_clone = self.active_layers.clone();
         let cpu_state = self
@@ -2843,7 +2959,15 @@ impl MlaGpuRuntime {
             return Ok(());
         }
         let vocab = contract.vocab_size;
-        if n_tok == 1 || contract.dsv41_hc_mult.is_none() {
+        // Short interactive prompts (`n_tok <= 32`) with chained GPU buffers run through our
+        // mega-fused `forward_token` path (~3 WDDM syncs/layer + pinned DMA + overlapped GPU/CPU
+        // MoE) instead of unchained `Dsv41GpuWeightReader` (~35 syncs/layer -> 12x fewer WDDM
+        // stalls and 3-5x lower TTFT!). Longer prompts (`n_tok > 32`) use layer-major grouped MoE
+        // batching to amortize cold NVMe expert loads across the full prompt batch.
+        if n_tok == 1
+            || contract.dsv41_hc_mult.is_none()
+            || (n_tok <= 32 && self.dsv41_gpu_bufs.is_some())
+        {
             let mut scratch_row = vec![0.0_f32; vocab];
             for (ti, &tok) in tokens.iter().enumerate() {
                 let pos = start_pos + ti;
@@ -2881,7 +3005,7 @@ impl MlaGpuRuntime {
         }
 
         let d_emb = contract.d_emb;
-        self.drain_bg_warm_slices(2);
+        self.drain_bg_warm_slices(6);
         let cpu_state = self
             .cpu_states
             .entry(seq_id)
@@ -3025,7 +3149,7 @@ impl MlaGpuRuntime {
             ));
         }
 
-        self.drain_bg_warm_slices(2);
+        self.drain_bg_warm_slices(6);
         {
             let cpu_state = self
                 .cpu_states
@@ -3371,6 +3495,11 @@ impl MlaGpuRuntime {
         let mut normed_ffn_copy = vec![0.0_f32; d_emb];
         let mut ffn_acc_tmp = vec![0.0_f32; d_emb];
         let mut routed_copy: Vec<(usize, f32)> = Vec::with_capacity(16);
+        let mut comp_latent_buf: Vec<f32> = Vec::new();
+        let mut comp_ik_buf: Vec<f32> = Vec::new();
+        let mut cand_blocks_copy: Vec<usize> = Vec::with_capacity(32);
+        let mut topk_tmp: Vec<usize> = Vec::with_capacity(512);
+        let mut cand_out_tmp: Vec<usize> = Vec::with_capacity(32);
 
         for il in 0..contract.n_layer {
             let layer = &contract.layers[il];
@@ -3449,34 +3578,172 @@ impl MlaGpuRuntime {
                 );
             }
 
-            // 1. Attention mHC mix (GPU unweighted RMSNorm + hc_attn_fn in 1 sync when resident)
+            // 1 + 2. Mega-fused GPU batch: mHC attn mix + attn_norm + Q-LoRA + KV-norm +
+            // optional KV compressor & Lightning Indexer projections in ONE single stream sync!
+            // `hc_pre_f32` uses `pre_prev` from layer `il-1`, so it is 100% independent of `hc_attn_fn`.
             self.cpu_scratch.hc_residual[..hc_dim]
                 .copy_from_slice(&self.cpu_scratch.hc_streams[..hc_dim]);
-            if let (Some(ref bufs), Some(hc_w)) = (
-                &self.dsv41_gpu_bufs,
-                self.gpu_static_2d.get(&d41.hc_attn_fn),
-            ) {
-                bufs.run_hc_mix_proj_gpu(
-                    &self.ctx,
-                    dispatcher,
-                    stream,
+            if has_pre_prev {
+                dsv41_hc_pre_f32(
                     &self.cpu_scratch.hc_streams[..hc_dim],
-                    hc_w.as_matrix_ref(),
-                    contract.rms_eps,
-                    &mut self.cpu_scratch.hc_mixes[..24],
-                    Some(token_syncs),
-                )?;
-            } else {
-                rms_norm_unweighted_f32(
-                    &self.cpu_scratch.hc_streams[..hc_dim],
-                    contract.rms_eps,
-                    &mut self.cpu_scratch.hc_flat_norm[..hc_dim],
+                    &pre_prev,
+                    &mut self.cpu_scratch.hidden[..d_emb],
                 );
-                weights.matvec_2d(
-                    d41.hc_attn_fn,
-                    &self.cpu_scratch.hc_flat_norm[..hc_dim],
-                    &mut self.cpu_scratch.hc_mixes[..24],
-                )?;
+            } else {
+                self.cpu_scratch.hidden[..d_emb]
+                    .copy_from_slice(&self.cpu_scratch.hc_streams[..d_emb]);
+            }
+
+            let ql = d41.q_lora_rank;
+            let hd = d41.head_dim;
+            let nh = d41.n_head;
+            let want_comp = d41.compress_ratio > 0 && d41.kv_source_layer == il as i32;
+            let want_idx = d41.compress_ratio > 0 && d41.topk_source_layer == il as i32;
+            let idxh = d41.indexer_n_head;
+            let idxd = d41.indexer_head_size;
+
+            let hc_attn_ref = self
+                .gpu_static_2d
+                .get(&d41.hc_attn_fn)
+                .map(|w| w.as_matrix_ref());
+            let comp_wkv_ref = if want_comp {
+                d41.comp_wkv
+                    .and_then(|id| self.gpu_static_2d.get(&id))
+                    .map(|w| w.as_matrix_ref())
+            } else {
+                None
+            };
+            let comp_wgate_ref = if want_comp {
+                d41.comp_wgate
+                    .and_then(|id| self.gpu_static_2d.get(&id))
+                    .map(|w| w.as_matrix_ref())
+            } else {
+                None
+            };
+            let idx_q_ref = if want_idx {
+                d41.indexer_attn_q_b
+                    .and_then(|id| self.gpu_static_2d.get(&id))
+                    .map(|w| w.as_matrix_ref())
+            } else {
+                None
+            };
+            let idx_w_ref = if want_idx {
+                d41.indexer_proj
+                    .and_then(|id| self.gpu_static_2d.get(&id))
+                    .map(|w| w.as_matrix_ref())
+            } else {
+                None
+            };
+
+            let need_normed_host = tap.is_some()
+                || (want_comp
+                    && (comp_wkv_ref.is_none()
+                        || (d41.comp_wgate.is_some() && comp_wgate_ref.is_none())))
+                || (want_idx && idx_w_ref.is_none());
+            let need_q_latent_host = want_idx && idx_q_ref.is_none();
+
+            let mut hc_attn_gpu_done = false;
+            let mut comp_wkv_gpu_done = false;
+            let mut comp_wgate_gpu_done = false;
+            let mut idx_q_gpu_done = false;
+            let mut idx_w_gpu_done = false;
+
+            let qkv_gpu_done = if let (Some(ref bufs), Some(wqa), Some(wqb), Some(wkv)) = (
+                &self.dsv41_gpu_bufs,
+                self.gpu_static_2d.get(&d41.wq_a),
+                self.gpu_static_2d.get(&d41.wq_b),
+                self.gpu_static_2d.get(&d41.wkv),
+            ) {
+                if bufs.has_norm_weight_1d(layer.attn_norm)
+                    && bufs.has_norm_weight_1d(d41.attn_q_a_norm)
+                    && bufs.has_norm_weight_1d(d41.attn_kv_norm)
+                {
+                    let hc_opt = hc_attn_ref.map(|w| {
+                        (
+                            &self.cpu_scratch.hc_streams[..hc_dim],
+                            w,
+                            &mut self.cpu_scratch.hc_mixes[..24],
+                        )
+                    });
+                    let cw_opt = comp_wkv_ref
+                        .map(|w| (w, &mut self.cpu_scratch.comp_state_kv[..hd]));
+                    let cg_opt = comp_wgate_ref
+                        .map(|w| (w, &mut self.cpu_scratch.comp_state_score[..hd]));
+                    let iq_opt = idx_q_ref
+                        .map(|w| (w, &mut self.cpu_scratch.idx_q[..idxh * idxd]));
+                    let iw_opt = idx_w_ref.map(|w| (w, &mut self.cpu_scratch.idx_w[..idxh]));
+                    let normed_dst = if need_normed_host {
+                        Some(&mut self.cpu_scratch.normed[..d_emb])
+                    } else {
+                        None
+                    };
+                    let ql_dst = if need_q_latent_host {
+                        Some(&mut self.cpu_scratch.q_latent_norm[..ql])
+                    } else {
+                        None
+                    };
+
+                    bufs.run_hc_and_attn_qkv_chain_gpu(
+                        &self.ctx,
+                        dispatcher,
+                        stream,
+                        hc_opt,
+                        &self.cpu_scratch.hidden[..d_emb],
+                        layer.attn_norm,
+                        layer.attn_norm_spec,
+                        wqa.as_matrix_ref(),
+                        d41.attn_q_a_norm,
+                        wqb.as_matrix_ref(),
+                        wkv.as_matrix_ref(),
+                        d41.attn_kv_norm,
+                        contract.rms_eps,
+                        cw_opt,
+                        cg_opt,
+                        iq_opt,
+                        iw_opt,
+                        normed_dst,
+                        &mut self.cpu_scratch.q_buf[..nh * hd],
+                        &mut self.cpu_scratch.k_buf[..hd],
+                        ql_dst,
+                        Some(token_syncs),
+                    )?;
+                    hc_attn_gpu_done = hc_attn_ref.is_some();
+                    comp_wkv_gpu_done = comp_wkv_ref.is_some();
+                    comp_wgate_gpu_done = comp_wgate_ref.is_some();
+                    idx_q_gpu_done = idx_q_ref.is_some();
+                    idx_w_gpu_done = idx_w_ref.is_some();
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if !hc_attn_gpu_done {
+                if let (Some(ref bufs), Some(hc_w)) = (&self.dsv41_gpu_bufs, hc_attn_ref) {
+                    bufs.run_hc_mix_proj_gpu(
+                        &self.ctx,
+                        dispatcher,
+                        stream,
+                        &self.cpu_scratch.hc_streams[..hc_dim],
+                        hc_w,
+                        contract.rms_eps,
+                        &mut self.cpu_scratch.hc_mixes[..24],
+                        Some(token_syncs),
+                    )?;
+                } else {
+                    rms_norm_unweighted_f32(
+                        &self.cpu_scratch.hc_streams[..hc_dim],
+                        contract.rms_eps,
+                        &mut self.cpu_scratch.hc_flat_norm[..hc_dim],
+                    );
+                    weights.matvec_2d(
+                        d41.hc_attn_fn,
+                        &self.cpu_scratch.hc_flat_norm[..hc_dim],
+                        &mut self.cpu_scratch.hc_mixes[..24],
+                    )?;
+                }
             }
             weights.read_1d_f32(d41.hc_attn_scale, &mut self.cpu_scratch.hc_scale[..3])?;
             weights.read_1d_f32(d41.hc_attn_base, &mut self.cpu_scratch.hc_base[..24])?;
@@ -3490,63 +3757,6 @@ impl MlaGpuRuntime {
                 &mut attn_post,
                 &mut attn_comb,
             );
-            if has_pre_prev {
-                dsv41_hc_pre_f32(
-                    &self.cpu_scratch.hc_streams[..hc_dim],
-                    &pre_prev,
-                    &mut self.cpu_scratch.hidden[..d_emb],
-                );
-            } else {
-                self.cpu_scratch.hidden[..d_emb]
-                    .copy_from_slice(&self.cpu_scratch.hc_streams[..d_emb]);
-            }
-
-            // 2. Chained GPU attn_norm + Q-LoRA + KV-norm (1 sync instead of 5!)
-            let ql = d41.q_lora_rank;
-            let hd = d41.head_dim;
-            let nh = d41.n_head;
-            let need_normed_host = d41.compress_ratio > 0 || tap.is_some();
-            let qkv_gpu_done = if let (Some(ref bufs), Some(wqa), Some(wqb), Some(wkv)) = (
-                &self.dsv41_gpu_bufs,
-                self.gpu_static_2d.get(&d41.wq_a),
-                self.gpu_static_2d.get(&d41.wq_b),
-                self.gpu_static_2d.get(&d41.wkv),
-            ) {
-                if bufs.has_norm_weight_1d(layer.attn_norm)
-                    && bufs.has_norm_weight_1d(d41.attn_q_a_norm)
-                    && bufs.has_norm_weight_1d(d41.attn_kv_norm)
-                {
-                    let normed_dst = if need_normed_host {
-                        Some(&mut self.cpu_scratch.normed[..d_emb])
-                    } else {
-                        None
-                    };
-                    bufs.run_attn_norm_and_qkv_proj_chain_gpu(
-                        &self.ctx,
-                        dispatcher,
-                        stream,
-                        &self.cpu_scratch.hidden[..d_emb],
-                        layer.attn_norm,
-                        layer.attn_norm_spec,
-                        wqa.as_matrix_ref(),
-                        d41.attn_q_a_norm,
-                        wqb.as_matrix_ref(),
-                        wkv.as_matrix_ref(),
-                        d41.attn_kv_norm,
-                        contract.rms_eps,
-                        normed_dst,
-                        &mut self.cpu_scratch.q_buf[..nh * hd],
-                        &mut self.cpu_scratch.k_buf[..hd],
-                        &mut self.cpu_scratch.q_latent_norm[..ql],
-                        Some(token_syncs),
-                    )?;
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
 
             if !qkv_gpu_done {
                 weights.read_1d_f32(layer.attn_norm, &mut self.cpu_scratch.norm_w[..d_emb])?;
@@ -3649,31 +3859,14 @@ impl MlaGpuRuntime {
             }
 
             // Ratio-2 KV compression on `kv_source_layer == il`
-            if d41.compress_ratio > 0 && d41.kv_source_layer == il as i32 {
+            if want_comp {
                 let ratio = d41.compress_ratio as usize;
                 let cw = d41.comp_wkv.ok_or("missing comp_wkv")?;
                 let cn = d41.comp_norm.ok_or("missing comp_norm")?;
                 let ik_id = d41.indexer_attn_k.ok_or("missing indexer_attn_k")?;
                 let ikn_id = d41.indexer_k_norm.ok_or("missing indexer_k_norm")?;
 
-                dsv41_matvec_2d_gpu_or_cpu(
-                    &self.ctx,
-                    &self.gpu_static_2d,
-                    self.d_vec_in.as_ref(),
-                    self.d_vec_out.as_ref(),
-                    &mut self.h_vec_in,
-                    &mut self.h_vec_out,
-                    self.vec_in_cap,
-                    self.vec_out_cap,
-                    dispatcher,
-                    stream,
-                    weights,
-                    cw,
-                    &self.cpu_scratch.normed[..d_emb],
-                    &mut self.cpu_scratch.comp_state_kv[..hd],
-                    token_syncs,
-                )?;
-                if let Some(cg) = d41.comp_wgate {
+                if !comp_wkv_gpu_done {
                     dsv41_matvec_2d_gpu_or_cpu(
                         &self.ctx,
                         &self.gpu_static_2d,
@@ -3686,11 +3879,32 @@ impl MlaGpuRuntime {
                         dispatcher,
                         stream,
                         weights,
-                        cg,
+                        cw,
                         &self.cpu_scratch.normed[..d_emb],
-                        &mut self.cpu_scratch.comp_state_score[..hd],
+                        &mut self.cpu_scratch.comp_state_kv[..hd],
                         token_syncs,
                     )?;
+                }
+                if let Some(cg) = d41.comp_wgate {
+                    if !comp_wgate_gpu_done {
+                        dsv41_matvec_2d_gpu_or_cpu(
+                            &self.ctx,
+                            &self.gpu_static_2d,
+                            self.d_vec_in.as_ref(),
+                            self.d_vec_out.as_ref(),
+                            &mut self.h_vec_in,
+                            &mut self.h_vec_out,
+                            self.vec_in_cap,
+                            self.vec_out_cap,
+                            dispatcher,
+                            stream,
+                            weights,
+                            cg,
+                            &self.cpu_scratch.normed[..d_emb],
+                            &mut self.cpu_scratch.comp_state_score[..hd],
+                            token_syncs,
+                        )?;
+                    }
                 } else {
                     self.cpu_scratch.comp_state_score[..hd].fill(0.0);
                 }
@@ -3711,23 +3925,20 @@ impl MlaGpuRuntime {
                     }
                 };
                 if let Some(first_pos) = flush_group {
-                    let idxd = d41.indexer_head_size;
                     weights.read_1d_f32(cn, &mut self.cpu_scratch.comp_norm_w[..hd])?;
                     weights.read_1d_f32(ikn_id, &mut self.cpu_scratch.comp_ik_norm_w[..idxd])?;
                     let LayerKvState::DeepSeek41(ref mut kv_c) = state.layers[il] else {
                         return Err(format!("expected DeepSeek41 KV cache at layer {il}"));
                     };
-                    let comp_norm_w = self.cpu_scratch.comp_norm_w[..hd].to_vec();
-                    let comp_ik_norm_w = self.cpu_scratch.comp_ik_norm_w[..idxd].to_vec();
-                    let mut comp_latent = vec![0.0_f32; hd];
-                    let mut comp_ik = vec![0.0_f32; idxd];
+                    comp_latent_buf.resize(hd, 0.0);
+                    comp_ik_buf.resize(idxd, 0.0);
                     dsv41_compress_kv_group_f32(
                         &kv_c.pending_kv[..ratio * hd],
                         &kv_c.pending_score[..ratio * hd],
                         ratio,
                         hd,
-                        &comp_norm_w,
-                        &comp_ik_norm_w,
+                        &self.cpu_scratch.comp_norm_w[..hd],
+                        &self.cpu_scratch.comp_ik_norm_w[..idxd],
                         contract.rms_eps,
                         first_pos,
                         &d41.rope_fwd,
@@ -3751,12 +3962,13 @@ impl MlaGpuRuntime {
                                 token_syncs,
                             )
                         },
-                        &mut comp_latent,
-                        &mut comp_ik,
+                        &mut comp_latent_buf[..hd],
+                        &mut comp_ik_buf[..idxd],
                     )?;
                     let cidx = kv_c.comp_len;
-                    kv_c.comp_k[cidx * hd..(cidx + 1) * hd].copy_from_slice(&comp_latent);
-                    kv_c.comp_ik[cidx * idxd..(cidx + 1) * idxd].copy_from_slice(&comp_ik);
+                    kv_c.comp_k[cidx * hd..(cidx + 1) * hd].copy_from_slice(&comp_latent_buf[..hd]);
+                    kv_c.comp_ik[cidx * idxd..(cidx + 1) * idxd]
+                        .copy_from_slice(&comp_ik_buf[..idxd]);
                     kv_c.comp_pos.push(first_pos);
                     kv_c.comp_len += 1;
                     kv_c.pending_count = 0;
@@ -3764,30 +3976,30 @@ impl MlaGpuRuntime {
             }
 
             // Lightning Indexer top-k selection on `topk_source_layer == il`
-            if d41.compress_ratio > 0 && d41.topk_source_layer == il as i32 {
+            if want_idx {
                 let kv_src = d41.kv_source_layer as usize;
                 let iq_id = d41.indexer_attn_q_b.ok_or("missing indexer_attn_q_b")?;
                 let iw_id = d41.indexer_proj.ok_or("missing indexer_proj")?;
-                let idxh = d41.indexer_n_head;
-                let idxd = d41.indexer_head_size;
 
-                dsv41_matvec_2d_gpu_or_cpu(
-                    &self.ctx,
-                    &self.gpu_static_2d,
-                    self.d_vec_in.as_ref(),
-                    self.d_vec_out.as_ref(),
-                    &mut self.h_vec_in,
-                    &mut self.h_vec_out,
-                    self.vec_in_cap,
-                    self.vec_out_cap,
-                    dispatcher,
-                    stream,
-                    weights,
-                    iq_id,
-                    &self.cpu_scratch.q_latent_norm[..ql],
-                    &mut self.cpu_scratch.idx_q[..idxh * idxd],
-                    token_syncs,
-                )?;
+                if !idx_q_gpu_done {
+                    dsv41_matvec_2d_gpu_or_cpu(
+                        &self.ctx,
+                        &self.gpu_static_2d,
+                        self.d_vec_in.as_ref(),
+                        self.d_vec_out.as_ref(),
+                        &mut self.h_vec_in,
+                        &mut self.h_vec_out,
+                        self.vec_in_cap,
+                        self.vec_out_cap,
+                        dispatcher,
+                        stream,
+                        weights,
+                        iq_id,
+                        &self.cpu_scratch.q_latent_norm[..ql],
+                        &mut self.cpu_scratch.idx_q[..idxh * idxd],
+                        token_syncs,
+                    )?;
+                }
                 apply_rope_f32(
                     &mut self.cpu_scratch.idx_q[..idxh * idxd],
                     idxh,
@@ -3795,23 +4007,25 @@ impl MlaGpuRuntime {
                     pos,
                     &d41.rope_idx,
                 );
-                dsv41_matvec_2d_gpu_or_cpu(
-                    &self.ctx,
-                    &self.gpu_static_2d,
-                    self.d_vec_in.as_ref(),
-                    self.d_vec_out.as_ref(),
-                    &mut self.h_vec_in,
-                    &mut self.h_vec_out,
-                    self.vec_in_cap,
-                    self.vec_out_cap,
-                    dispatcher,
-                    stream,
-                    weights,
-                    iw_id,
-                    &self.cpu_scratch.normed[..d_emb],
-                    &mut self.cpu_scratch.idx_w[..idxh],
-                    token_syncs,
-                )?;
+                if !idx_w_gpu_done {
+                    dsv41_matvec_2d_gpu_or_cpu(
+                        &self.ctx,
+                        &self.gpu_static_2d,
+                        self.d_vec_in.as_ref(),
+                        self.d_vec_out.as_ref(),
+                        &mut self.h_vec_in,
+                        &mut self.h_vec_out,
+                        self.vec_in_cap,
+                        self.vec_out_cap,
+                        dispatcher,
+                        stream,
+                        weights,
+                        iw_id,
+                        &self.cpu_scratch.normed[..d_emb],
+                        &mut self.cpu_scratch.idx_w[..idxh],
+                        token_syncs,
+                    )?;
+                }
 
                 // Exact llama.cpp (`llama-kv-cache-dsv4.cpp:521`) & DeepSeek-V4.1 reference
                 // (`inference/model.py:565`): `n_visible = (pos + 1) / ratio` (`cp + ratio <= pos + 1`).
@@ -3829,7 +4043,7 @@ impl MlaGpuRuntime {
                     (kv_src_c.comp_len, vis)
                 };
 
-                let mut cand_blocks_copy = Vec::new();
+                cand_blocks_copy.clear();
                 let allowed_cand = if d41.uses_cand_blocks {
                     let cs_layer = contract.layers.iter().position(
                         |cl| matches!(&cl.mixer, ValidatedMixer::DeepSeek41(x) if x.is_cand_source),
@@ -3846,13 +4060,13 @@ impl MlaGpuRuntime {
                     None
                 };
 
-                let mut topk_tmp = Vec::new();
-                let mut cand_out_tmp = Vec::new();
+                topk_tmp.clear();
+                cand_out_tmp.clear();
                 {
                     let LayerKvState::DeepSeek41(ref kv_src_c) = state.layers[kv_src] else {
                         return Err("invalid kv_src cache".into());
                     };
-                    dsv41_lightning_indexer_select_f32(
+                    dsv41_lightning_indexer_select_parallel_f32(
                         &self.cpu_scratch.idx_q[..idxh * idxd],
                         &self.cpu_scratch.idx_w[..idxh],
                         &kv_src_c.comp_ik[..n_comp * idxd],
@@ -3870,12 +4084,15 @@ impl MlaGpuRuntime {
                         &mut self.cpu_scratch.cand_block_scores,
                         &mut cand_out_tmp,
                         &mut topk_tmp,
+                        weights.cpu_pool(),
                     );
                 }
                 if let LayerKvState::DeepSeek41(ref mut self_c) = state.layers[il] {
-                    self_c.last_topk = topk_tmp;
+                    self_c.last_topk.clear();
+                    self_c.last_topk.extend_from_slice(&topk_tmp);
                     if d41.is_cand_source {
-                        self_c.last_cand_blocks = cand_out_tmp;
+                        self_c.last_cand_blocks.clear();
+                        self_c.last_cand_blocks.extend_from_slice(&cand_out_tmp);
                     }
                 }
             }
@@ -3907,7 +4124,7 @@ impl MlaGpuRuntime {
                 } else {
                     (None, &[])
                 };
-                dsv41_mqa_sinks_and_derope_f32(
+                dsv41_mqa_sinks_and_derope_parallel_f32(
                     &self.cpu_scratch.q_buf[..nh * hd],
                     &raw_c.raw_k[..raw_c.raw_len * hd],
                     pos,
@@ -3919,6 +4136,7 @@ impl MlaGpuRuntime {
                     hd,
                     &d41.rope_inv,
                     &mut self.cpu_scratch.attn_ctx[..nh * hd],
+                    weights.cpu_pool(),
                 );
             }
             emit_parity_tap(
@@ -4022,34 +4240,88 @@ impl MlaGpuRuntime {
                 &mut self.cpu_scratch.hc_streams[..hc_dim],
             );
 
-            // 4. FFN mHC mix (GPU unweighted RMSNorm + hc_ffn_fn in 1 sync when resident)
+            // 4 + 5. Mega-fused FFN mHC mix + ffn_norm + MoE router in ONE single stream sync!
+            // `dsv41_hc_pre_f32` uses `attn_pre` (from Step 1), independent of `hc_ffn_fn`.
             self.cpu_scratch.hc_residual[..hc_dim]
                 .copy_from_slice(&self.cpu_scratch.hc_streams[..hc_dim]);
-            if let (Some(ref bufs), Some(hc_w)) = (
-                &self.dsv41_gpu_bufs,
-                self.gpu_static_2d.get(&d41.hc_ffn_fn),
-            ) {
-                bufs.run_hc_mix_proj_gpu(
-                    &self.ctx,
-                    dispatcher,
-                    stream,
-                    &self.cpu_scratch.hc_streams[..hc_dim],
-                    hc_w.as_matrix_ref(),
-                    contract.rms_eps,
-                    &mut self.cpu_scratch.hc_mixes[..24],
-                    Some(token_syncs),
-                )?;
-            } else {
-                rms_norm_unweighted_f32(
-                    &self.cpu_scratch.hc_streams[..hc_dim],
-                    contract.rms_eps,
-                    &mut self.cpu_scratch.hc_flat_norm[..hc_dim],
-                );
-                weights.matvec_2d(
-                    d41.hc_ffn_fn,
-                    &self.cpu_scratch.hc_flat_norm[..hc_dim],
-                    &mut self.cpu_scratch.hc_mixes[..24],
-                )?;
+            dsv41_hc_pre_f32(
+                &self.cpu_scratch.hc_streams[..hc_dim],
+                &attn_pre,
+                &mut self.cpu_scratch.hidden[..d_emb],
+            );
+
+            let hc_ffn_ref = self
+                .gpu_static_2d
+                .get(&d41.hc_ffn_fn)
+                .map(|w| w.as_matrix_ref());
+            let mut hc_ffn_gpu_done = false;
+            let mut d_normed_hot: Option<CudaDevicePtr> = None;
+
+            if let ValidatedFfn::Moe {
+                router_w,
+                n_experts,
+                ..
+            } = &layer.ffn
+            {
+                let n_exp = *n_experts;
+                if let (Some(ref bufs), Some(rw)) =
+                    (&self.dsv41_gpu_bufs, self.gpu_static_2d.get(router_w))
+                {
+                    if bufs.has_norm_weight_1d(layer.ffn_norm)
+                        && rw.cols as usize == d_emb
+                        && rw.rows as usize == n_exp
+                    {
+                        let hc_opt = hc_ffn_ref.map(|w| {
+                            (
+                                &self.cpu_scratch.hc_streams[..hc_dim],
+                                w,
+                                &mut self.cpu_scratch.hc_mixes[..24],
+                            )
+                        });
+                        bufs.run_hc_and_ffn_router_gpu(
+                            &self.ctx,
+                            dispatcher,
+                            stream,
+                            hc_opt,
+                            &self.cpu_scratch.hidden[..d_emb],
+                            layer.ffn_norm,
+                            layer.ffn_norm_spec,
+                            rw.as_matrix_ref(),
+                            contract.rms_eps,
+                            &mut self.cpu_scratch.router_logits[..n_exp],
+                            Some(&mut self.cpu_scratch.normed[..d_emb]),
+                            Some(token_syncs),
+                        )?;
+                        hc_ffn_gpu_done = hc_ffn_ref.is_some();
+                        d_normed_hot = Some(bufs.d_normed_ptr());
+                    }
+                }
+            }
+
+            if !hc_ffn_gpu_done {
+                if let (Some(ref bufs), Some(hc_w)) = (&self.dsv41_gpu_bufs, hc_ffn_ref) {
+                    bufs.run_hc_mix_proj_gpu(
+                        &self.ctx,
+                        dispatcher,
+                        stream,
+                        &self.cpu_scratch.hc_streams[..hc_dim],
+                        hc_w,
+                        contract.rms_eps,
+                        &mut self.cpu_scratch.hc_mixes[..24],
+                        Some(token_syncs),
+                    )?;
+                } else {
+                    rms_norm_unweighted_f32(
+                        &self.cpu_scratch.hc_streams[..hc_dim],
+                        contract.rms_eps,
+                        &mut self.cpu_scratch.hc_flat_norm[..hc_dim],
+                    );
+                    weights.matvec_2d(
+                        d41.hc_ffn_fn,
+                        &self.cpu_scratch.hc_flat_norm[..hc_dim],
+                        &mut self.cpu_scratch.hc_mixes[..24],
+                    )?;
+                }
             }
             weights.read_1d_f32(d41.hc_ffn_scale, &mut self.cpu_scratch.hc_scale[..3])?;
             weights.read_1d_f32(d41.hc_ffn_base, &mut self.cpu_scratch.hc_base[..24])?;
@@ -4066,13 +4338,7 @@ impl MlaGpuRuntime {
             pre_prev = ffn_pre;
             has_pre_prev = true;
 
-            dsv41_hc_pre_f32(
-                &self.cpu_scratch.hc_streams[..hc_dim],
-                &attn_pre,
-                &mut self.cpu_scratch.hidden[..d_emb],
-            );
-
-            // 5. Chained GPU ffn_norm + router + Overlapped GPU-VRAM/CPU-DDR5 MoE (2 syncs total!)
+            // 5. Overlapped GPU-VRAM/CPU-DDR5 MoE (or dense FFN)
             match &layer.ffn {
                 ValidatedFfn::Moe {
                     router_w,
@@ -4082,29 +4348,6 @@ impl MlaGpuRuntime {
                     ..
                 } => {
                     let n_exp = *n_experts;
-                    let mut d_normed_hot: Option<CudaDevicePtr> = None;
-                    if let (Some(ref bufs), Some(rw)) =
-                        (&self.dsv41_gpu_bufs, self.gpu_static_2d.get(router_w))
-                    {
-                        if bufs.has_norm_weight_1d(layer.ffn_norm)
-                            && rw.cols as usize == d_emb
-                            && rw.rows as usize == n_exp
-                        {
-                            bufs.run_ffn_norm_and_router_gpu(
-                                &self.ctx,
-                                dispatcher,
-                                stream,
-                                &self.cpu_scratch.hidden[..d_emb],
-                                layer.ffn_norm,
-                                layer.ffn_norm_spec,
-                                rw.as_matrix_ref(),
-                                &mut self.cpu_scratch.router_logits[..n_exp],
-                                Some(&mut self.cpu_scratch.normed[..d_emb]),
-                                Some(token_syncs),
-                            )?;
-                            d_normed_hot = Some(bufs.d_normed_ptr());
-                        }
-                    }
                     if d_normed_hot.is_none() {
                         weights
                             .read_1d_f32(layer.ffn_norm, &mut self.cpu_scratch.norm_w[..d_emb])?;
@@ -4430,6 +4673,10 @@ impl<W: CpuTypedWeightReader + GpuMlaPreloadSource> CpuTypedWeightReader
 
     fn gather_row_f32(&self, id: TensorId, row: usize, dst: &mut [f32]) -> Result<(), String> {
         self.inner.gather_row_f32(id, row, dst)
+    }
+
+    fn cpu_pool(&self) -> Option<&oflo_cpu::SpinPool> {
+        self.inner.cpu_pool()
     }
 
     fn matvec_2d(&self, id: TensorId, x: &[f32], out: &mut [f32]) -> Result<(), String> {

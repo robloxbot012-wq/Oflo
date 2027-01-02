@@ -198,8 +198,17 @@ public sealed class CollectorAndParserTests
             var warm = await coord.RefreshAsync(CancellationToken.None);
 
             var allTime = warm.ByWindow[TimeWindow.AllTime];
-            Assert.True(allTime.CloudTotals.TotalTokens > 0 || allTime.LocalTotals.TotalTokens > 0, "Expected non-empty usage on this workstation");
-            Assert.True(warm.LastScanDurationMs < 200, $"Expected warm incremental refresh < 200ms, got {warm.LastScanDurationMs}ms");
+            bool isCi = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("CI"))
+                || !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("GITHUB_ACTIONS"));
+            if (!isCi)
+            {
+                Assert.True(allTime.CloudTotals.TotalTokens > 0 || allTime.LocalTotals.TotalTokens > 0, "Expected non-empty usage on this workstation");
+                Assert.True(warm.LastScanDurationMs < 200, $"Expected warm incremental refresh < 200ms, got {warm.LastScanDurationMs}ms");
+            }
+            else
+            {
+                Assert.True(warm.LastScanDurationMs < 2000, $"Expected warm incremental refresh < 2000ms on CI, got {warm.LastScanDurationMs}ms");
+            }
 
             long sumTools = allTime.ToolSummaries.Sum(t => t.Totals.TotalTokens);
             long grand = allTime.LocalTotals.TotalTokens + allTime.CloudTotals.TotalTokens;

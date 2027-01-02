@@ -16,6 +16,7 @@ use crate::arch::{
     LayerMixerKind,
 };
 use crate::contract::{TensorId, ValidatedModelContract};
+use crate::expert_io::{AsyncExpertIoEngine, ExpertIoConfig, ExpertSliceSpan};
 use crate::graph_compile::{
     compile_execution_plan, CompiledExecutionPlan, HardwareBudgetSpec, RemoteStagePeer,
     StagePlacement,
@@ -27,7 +28,7 @@ use crate::runtime_cpu_typed::{
     embed_tokens_typed, forward_contract_layer_range, forward_token_typed, lm_head_typed,
     CpuTypedScratch, CpuTypedState, CpuTypedWeightReader,
 };
-use crate::runtime_mla_gpu::{GpuMlaPreloadSource, MlaGpuRuntime};
+use crate::runtime_mla_gpu::{BgMlaSliceLoader, GpuMlaPreloadSource, MlaGpuRuntime};
 use crate::runtime_std_gpu::{GpuPreloadSource, StandardGpuRuntime};
 use crate::sampler::{
     greedy_argmax, sample_token_with_scratch, verify_speculative_chunk, ActiveSamplerState,
@@ -820,7 +821,7 @@ struct OpenShard {
     data_offset: u64,
 }
 
-type ExpertSliceCache = RwLock<HashMap<(String, usize), (Arc<Vec<u8>>, WeightLayout)>>;
+type ExpertSliceCache = RwLock<HashMap<(u32, usize), (Arc<Vec<u8>>, WeightLayout)>>;
 type StaticMatrixCache = RwLock<HashMap<String, (Arc<Vec<u8>>, WeightLayout)>>;
 
 const PERSIST_IDX_MAGIC: &[u8; 8] = b"OFLOT128";
@@ -1083,19 +1084,21 @@ impl PersistentSlabCache {
 pub struct GgufWeightStore {
     shards: Vec<OpenShard>,
     tensors: HashMap<String, GgufTensorMeta>,
+    tensor_ids: HashMap<String, u32>,
     static_cache: StaticMatrixCache,
     static_cache_order: Mutex<VecDeque<String>>,
     static_cache_bytes: AtomicUsize,
     static_cache_cap_bytes: usize,
     f32_vec_cache: RwLock<HashMap<String, Arc<Vec<f32>>>>,
-    /// Bounded host DDR5 cache strictly for Tier-2 (CPU) MoE expert slices `(tensor_name, expert_id)`.
+    /// Bounded host DDR5 cache strictly for Tier-2 (CPU) MoE expert slices `(tensor_id, expert_id)`.
     expert_cache: ExpertSliceCache,
-    expert_cache_order: Mutex<VecDeque<(String, usize)>>,
+    expert_cache_order: Mutex<VecDeque<(u32, usize)>>,
     expert_cache_bytes: AtomicUsize,
     expert_cache_cap_bytes: usize,
     expert_cache_hits: AtomicUsize,
     expert_cache_misses: AtomicUsize,
     persist_slabs: Option<PersistentSlabCache>,
+    expert_io: Option<AsyncExpertIoEngine>,
 }
 
 /// Cached 2D GGUF weight matrix payload `(bytes, rows, cols, quant, layout)`.
@@ -1121,9 +1124,23 @@ impl GgufWeightStore {
         let cap_bytes = ((usable_ram.saturating_mul(80)) / 100)
             .max(1024 * 1024 * 1024) as usize;
         let persist_slabs = PersistentSlabCache::try_open(discovered);
+        let mut tensor_ids = HashMap::with_capacity(discovered.tensor_index.len());
+        for (idx, name) in discovered.tensor_index.keys().enumerate() {
+            tensor_ids.insert(name.clone(), idx as u32);
+        }
+        let expert_io = AsyncExpertIoEngine::open_from_discovered(
+            discovered,
+            ExpertIoConfig {
+                enable_bg_repack: false,
+                enable_bg_prefetch: false,
+                ..ExpertIoConfig::default()
+            },
+        )
+        .ok();
         Ok(Self {
             shards,
             tensors: discovered.tensor_index.clone(),
+            tensor_ids,
             static_cache: RwLock::new(HashMap::new()),
             static_cache_order: Mutex::new(VecDeque::with_capacity(2048)),
             static_cache_bytes: AtomicUsize::new(0),
@@ -1136,7 +1153,39 @@ impl GgufWeightStore {
             expert_cache_hits: AtomicUsize::new(0),
             expert_cache_misses: AtomicUsize::new(0),
             persist_slabs,
+            expert_io,
         })
+    }
+
+    #[inline]
+    fn expert_cache_key(&self, name: &str, expert_id: usize) -> Option<(u32, usize)> {
+        self.tensor_ids.get(name).map(|&tid| (tid, expert_id))
+    }
+
+    /// Computes exact byte size of a single MoE slice (`Tile128SoA` if repacked, else `RawGguf`)
+    /// purely from GGUF tensor metadata (`0 ms`, `0` disk I/O).
+    pub fn expert_slice_byte_len(&self, name: &str, expected_rows: usize) -> Option<usize> {
+        let meta = self.tensors.get(name)?;
+        let quant = ggml_type_to_quant(meta.ggml_type).ok()?;
+        let cols = meta.dims.first().copied().unwrap_or(0) as usize;
+        let dim1 = meta.dims.get(1).copied().unwrap_or(1) as usize;
+        let rows = if meta.dims.len() == 2 && dim1 > expected_rows && dim1.is_multiple_of(expected_rows) {
+            expected_rows
+        } else {
+            dim1
+        };
+        if cols == 0 || rows == 0 {
+            return None;
+        }
+        if quant.supports_tile128()
+            && quant.tile128_k_usize() > 0
+            && cols.is_multiple_of(quant.tile128_k_usize())
+        {
+            Some(quant.tile128_matrix_bytes(rows as u64, cols as u64) as usize)
+        } else {
+            let row_bytes = (cols / quant.block_elems_usize()) * quant.raw_block_bytes();
+            Some(rows.saturating_mul(row_bytes))
+        }
     }
 
     /// Inserts a static matrix/3D tensor into `static_cache` while strictly enforcing
@@ -1187,11 +1236,14 @@ impl GgufWeightStore {
     /// Evicts a single MoE expert slice `(name, expert_id)` from host DDR5 `expert_cache` once
     /// admitted into GDDR7 VRAM so VRAM and DDR5 hold strictly disjoint expert sets.
     pub fn evict_expert_single_slice(&self, name: &str, expert_id: usize) {
+        let Some(key) = self.expert_cache_key(name, expert_id) else {
+            return;
+        };
         if let Some((evicted, _)) = self
             .expert_cache
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&(name.to_string(), expert_id))
+            .remove(&key)
         {
             let cur = self.expert_cache_bytes.load(Ordering::Relaxed);
             self.expert_cache_bytes
@@ -1205,8 +1257,10 @@ impl GgufWeightStore {
         let mut guard = self.expert_cache.write().unwrap_or_else(|e| e.into_inner());
         let mut freed = 0usize;
         for name in [g_exps, u_exps, d_exps] {
-            if let Some((evicted, _)) = guard.remove(&(name.to_string(), eid)) {
-                freed += evicted.len();
+            if let Some(key) = self.expert_cache_key(name, eid) {
+                if let Some((evicted, _)) = guard.remove(&key) {
+                    freed += evicted.len();
+                }
             }
         }
         if freed > 0 {
@@ -1367,10 +1421,13 @@ impl GgufWeightStore {
         let dm = self.tensors.get(d_name)?;
         let gq = ggml_type_to_quant(gm.ggml_type).ok()?;
         let dq = ggml_type_to_quant(dm.ggml_type).ok()?;
+        let gk = self.expert_cache_key(g_name, eid)?;
+        let uk = self.expert_cache_key(u_name, eid)?;
+        let dk = self.expert_cache_key(d_name, eid)?;
         let cache = self.expert_cache.read().unwrap_or_else(|e| e.into_inner());
-        let (gb, gl) = cache.get(&(g_name.to_string(), eid))?;
-        let (ub, _) = cache.get(&(u_name.to_string(), eid))?;
-        let (db, dl) = cache.get(&(d_name.to_string(), eid))?;
+        let (gb, gl) = cache.get(&gk)?;
+        let (ub, _) = cache.get(&uk)?;
+        let (db, dl) = cache.get(&dk)?;
         self.expert_cache_hits.fetch_add(3, Ordering::Relaxed);
         let layout = if *gl == *dl { *gl } else { WeightLayout::RawGguf };
         Some((Arc::clone(gb), Arc::clone(ub), Arc::clone(db), gq, dq, layout))
@@ -1393,17 +1450,32 @@ impl GgufWeightStore {
             .tensors
             .get(name)
             .ok_or_else(|| format!("missing MoE tensor '{name}'"))?;
+        let rows = meta.dims.get(1).copied().unwrap_or(1) as usize;
+        self.read_expert_slice_rows_uncached(name, expert_id, rows)
+    }
+
+    /// Reads slice `expert_id` of `rows` contiguous rows without inserting into DDR5 `expert_cache`.
+    pub fn read_expert_slice_rows_uncached(
+        &self,
+        name: &str,
+        expert_id: usize,
+        rows: usize,
+    ) -> Result<MatrixBytesEntry, String> {
+        let meta = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| format!("missing MoE tensor '{name}'"))?;
         let quant = ggml_type_to_quant(meta.ggml_type)?;
         let cols = meta.dims.first().copied().unwrap_or(0) as usize;
-        let rows = meta.dims.get(1).copied().unwrap_or(1) as usize;
-        let key = (name.to_string(), expert_id);
-        if let Some((hit, layout)) = self
-            .expert_cache
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
-        {
-            return Ok((Arc::clone(hit), rows, cols, quant, *layout));
+        if let Some(key) = self.expert_cache_key(name, expert_id) {
+            if let Some((hit, layout)) = self
+                .expert_cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+            {
+                return Ok((Arc::clone(hit), rows, cols, quant, *layout));
+            }
         }
         let row_bytes = (cols / quant.block_elems_usize()) * quant.raw_block_bytes();
         let slice_bytes = rows * row_bytes;
@@ -1430,6 +1502,161 @@ impl GgufWeightStore {
             pc.enqueue_persist(name, expert_id, layout, &arc);
         }
         Ok((arc, rows, cols, quant, layout))
+    }
+
+    fn insert_expert_cache_entry(
+        &self,
+        key: (u32, usize),
+        arc: &Arc<Vec<u8>>,
+        layout: WeightLayout,
+    ) {
+        let cached_len = arc.len();
+        if cached_len > self.expert_cache_cap_bytes {
+            return;
+        }
+        let mut order = self
+            .expert_cache_order
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.expert_cache.write().unwrap_or_else(|e| e.into_inner());
+        let mut cur_bytes = self.expert_cache_bytes.load(Ordering::Relaxed);
+        let misses = self.expert_cache_misses.load(Ordering::Relaxed);
+        let low_os_ram = (misses & 31) == 0
+            && query_host_available_ram_bytes() < 1536 * 1024 * 1024;
+        let effective_cap = if low_os_ram {
+            cur_bytes.saturating_sub(cached_len.saturating_mul(8))
+        } else {
+            self.expert_cache_cap_bytes
+        };
+        while cur_bytes.saturating_add(cached_len) > effective_cap {
+            let Some(victim_key) = order.pop_front() else {
+                break;
+            };
+            if let Some((evicted, _)) = guard.remove(&victim_key) {
+                cur_bytes = cur_bytes.saturating_sub(evicted.len());
+            }
+        }
+        if let std::collections::hash_map::Entry::Vacant(e) = guard.entry(key) {
+            e.insert((Arc::clone(arc), layout));
+            order.push_back(key);
+            cur_bytes = cur_bytes.saturating_add(cached_len);
+        }
+        self.expert_cache_bytes.store(cur_bytes, Ordering::Relaxed);
+    }
+
+    /// High-QD Win11 `IoRing` batch prefetch + `SpinPool`-parallel `Tile128SoA` repack for cold
+    /// MoE expert slices (zero `std::thread::scope` OS thread spawns, zero `String` cache keys).
+    pub fn prefetch_expert_slices_batched(&self, pool: &SpinPool, items: &[(&str, usize)]) {
+        if items.is_empty() {
+            return;
+        }
+        let mut missing: Vec<(&str, u32, usize)> = Vec::with_capacity(items.len());
+        {
+            let cache = self.expert_cache.read().unwrap_or_else(|e| e.into_inner());
+            for &(name, eid) in items {
+                if let Some((tid, _)) = self.expert_cache_key(name, eid) {
+                    if !cache.contains_key(&(tid, eid)) {
+                        missing.push((name, tid, eid));
+                    }
+                }
+            }
+        }
+        if missing.is_empty() {
+            return;
+        }
+
+        // Fast path: submit ONE Win11 IoRing / DirectIO batch read for all truly cold NVMe slices,
+        // then repack in parallel on `SpinPool` (zero OS thread spawns).
+        if let Some(ref io) = self.expert_io {
+            let mut spans: Vec<ExpertSliceSpan> = Vec::with_capacity(missing.len());
+            let mut span_meta: Vec<(&str, u32, usize)> = Vec::with_capacity(missing.len());
+            for &(name, tid, eid) in &missing {
+                let Some(meta) = self.tensors.get(name) else {
+                    continue;
+                };
+                let Ok(quant) = ggml_type_to_quant(meta.ggml_type) else {
+                    continue;
+                };
+                let cols = meta.dims.first().copied().unwrap_or(0) as usize;
+                let rows = meta.dims.get(1).copied().unwrap_or(1) as usize;
+                let row_bytes = (cols / quant.block_elems_usize()) * quant.raw_block_bytes();
+                let slice_bytes = rows * row_bytes;
+                if let Some(ref pc) = self.persist_slabs {
+                    if let Some((persisted, lay)) = pc.read_if_present(name, eid, slice_bytes) {
+                        self.expert_cache_misses.fetch_add(1, Ordering::Relaxed);
+                        let arc = Arc::new(persisted);
+                        self.insert_expert_cache_entry((tid, eid), &arc, lay);
+                        continue;
+                    }
+                }
+                let Some(shard) = self.shards.get(meta.shard_idx) else {
+                    continue;
+                };
+                let abs_off = shard.data_offset + meta.rel_offset + (eid * slice_bytes) as u64;
+                spans.push(ExpertSliceSpan::new(
+                    name,
+                    eid,
+                    meta.shard_idx,
+                    abs_off,
+                    slice_bytes,
+                    rows,
+                    cols,
+                    quant,
+                ));
+                span_meta.push((name, tid, eid));
+            }
+            if spans.is_empty() {
+                return;
+            }
+            if let Ok(loaded) = io.read_expert_batch_fg(&spans) {
+                type RepackedSliceSlot = Mutex<Option<(Arc<Vec<u8>>, WeightLayout)>>;
+                let n = loaded.len();
+                let repacked: Vec<RepackedSliceSlot> = (0..n).map(|_| Mutex::new(None)).collect();
+                pool.parallel_for(n, |start, end| {
+                    for i in start..end {
+                        let item = &loaded[i];
+                        let sp = &item.span;
+                        let (arc, layout) = if sp.quant.supports_tile128()
+                            && sp.quant.tile128_k_usize() > 0
+                            && sp.cols.is_multiple_of(sp.quant.tile128_k_usize())
+                        {
+                            (
+                                Arc::new(repack_raw_gguf_to_tile128(
+                                    &item.bytes,
+                                    sp.rows,
+                                    sp.cols,
+                                    sp.quant,
+                                )),
+                                WeightLayout::Tile128SoA,
+                            )
+                        } else {
+                            (Arc::clone(&item.bytes), WeightLayout::RawGguf)
+                        };
+                        *repacked[i].lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some((arc, layout));
+                    }
+                });
+                for (i, &(name, tid, eid)) in span_meta.iter().enumerate() {
+                    if let Some((arc, layout)) =
+                        repacked[i].lock().unwrap_or_else(|e| e.into_inner()).take()
+                    {
+                        self.expert_cache_misses.fetch_add(1, Ordering::Relaxed);
+                        if let Some(ref pc) = self.persist_slabs {
+                            pc.enqueue_persist(name, eid, layout, &arc);
+                        }
+                        self.insert_expert_cache_entry((tid, eid), &arc, layout);
+                    }
+                }
+                return;
+            }
+        }
+
+        // Fallback: parallel read + repack on `SpinPool` (still 0 OS thread spawns).
+        pool.parallel_for(missing.len(), |start, end| {
+            for &(name, _, eid) in &missing[start..end] {
+                let _ = self.read_expert_slice(name, eid);
+            }
+        });
     }
 
     /// Reads a single 2D expert slice `[rows = dims[1], cols = dims[0]]` from a 3D MoE tensor
@@ -1464,7 +1691,9 @@ impl GgufWeightStore {
             .ok_or_else(|| format!("missing MoE tensor '{name}'"))?;
         let quant = ggml_type_to_quant(meta.ggml_type)?;
         let cols = meta.dims.first().copied().unwrap_or(0) as usize;
-        let key = (name.to_string(), expert_id);
+        let key = self
+            .expert_cache_key(name, expert_id)
+            .ok_or_else(|| format!("missing MoE tensor id '{name}'"))?;
         if let Some((hit, layout)) = self
             .expert_cache
             .read()
@@ -1498,43 +1727,11 @@ impl GgufWeightStore {
                 (buf, WeightLayout::RawGguf)
             }
         };
-        let cached_len = final_buf.len();
         let arc = Arc::new(final_buf);
         if let Some(ref pc) = self.persist_slabs {
             pc.enqueue_persist(name, expert_id, layout, &arc);
         }
-        if cached_len <= self.expert_cache_cap_bytes {
-            let mut order = self
-                .expert_cache_order
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let mut guard = self.expert_cache.write().unwrap_or_else(|e| e.into_inner());
-            let mut cur_bytes = self.expert_cache_bytes.load(Ordering::Relaxed);
-            // O(1) ring eviction (ZERO O(N) linear scan!) when host RAM cap OR live OS
-            // physical RAM safety floor (1.5 GiB) is reached — maximizes RAM without pagefile spill!
-            let misses = self.expert_cache_misses.load(Ordering::Relaxed);
-            let low_os_ram = (misses & 31) == 0
-                && query_host_available_ram_bytes() < 1536 * 1024 * 1024;
-            let effective_cap = if low_os_ram {
-                cur_bytes.saturating_sub(cached_len.saturating_mul(8))
-            } else {
-                self.expert_cache_cap_bytes
-            };
-            while cur_bytes.saturating_add(cached_len) > effective_cap {
-                let Some(victim_key) = order.pop_front() else {
-                    break;
-                };
-                if let Some((evicted, _)) = guard.remove(&victim_key) {
-                    cur_bytes = cur_bytes.saturating_sub(evicted.len());
-                }
-            }
-            if let std::collections::hash_map::Entry::Vacant(e) = guard.entry(key.clone()) {
-                e.insert((Arc::clone(&arc), layout));
-                order.push_back(key);
-                cur_bytes = cur_bytes.saturating_add(cached_len);
-            }
-            self.expert_cache_bytes.store(cur_bytes, Ordering::Relaxed);
-        }
+        self.insert_expert_cache_entry(key, &arc, layout);
         Ok((arc, rows, cols, quant, layout))
     }
 }
@@ -15021,7 +15218,7 @@ pub struct GgufCpuHybridBackend {
 /// Zero-copy adapter connecting [`GgufWeightStore`] + [`SpinPool`] + [`ValidatedModelContract`]
 /// to [`CpuTypedWeightReader`], [`GpuPreloadSource`], and [`GpuMlaPreloadSource`].
 struct GgufStoreTypedReader<'a> {
-    store: &'a GgufWeightStore,
+    store: &'a Arc<GgufWeightStore>,
     pool: &'a SpinPool,
     contract: &'a ValidatedModelContract,
     embed_cache: Option<&'a RwLock<HashMap<u32, Vec<f32>>>>,
@@ -15087,6 +15284,10 @@ impl CpuTypedWeightReader for GgufStoreTypedReader<'_> {
             .first()
             .copied()
             .map(|d| d as usize)
+    }
+
+    fn cpu_pool(&self) -> Option<&SpinPool> {
+        Some(self.pool)
     }
 
     fn matvec_2d(&self, id: TensorId, x: &[f32], out: &mut [f32]) -> Result<(), String> {
@@ -15231,36 +15432,13 @@ impl CpuTypedWeightReader for GgufStoreTypedReader<'_> {
         let g_name = self.name(gate);
         let u_name = self.name(up);
         let d_name = self.name(down);
-        let mut missing: Vec<(&str, usize)> = Vec::with_capacity(expert_ids.len() * 3);
-        {
-            let cache = self
-                .store
-                .expert_cache
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
-            for &eid in expert_ids {
-                for name in [g_name, u_name, d_name] {
-                    if !cache.contains_key(&(name.to_string(), eid)) {
-                        missing.push((name, eid));
-                    }
-                }
-            }
+        let mut req: Vec<(&str, usize)> = Vec::with_capacity(expert_ids.len() * 3);
+        for &eid in expert_ids {
+            req.push((g_name, eid));
+            req.push((u_name, eid));
+            req.push((d_name, eid));
         }
-        if missing.len() <= 1 {
-            return;
-        }
-        let workers = missing.len().min(8);
-        let chunk_size = missing.len().div_ceil(workers);
-        let store = self.store;
-        std::thread::scope(|s| {
-            for chunk in missing.chunks(chunk_size) {
-                s.spawn(move || {
-                    for &(name, eid) in chunk {
-                        let _ = store.read_expert_slice(name, eid);
-                    }
-                });
-            }
-        });
+        self.store.prefetch_expert_slices_batched(self.pool, &req);
     }
 }
 
@@ -15330,6 +15508,35 @@ impl GpuMlaPreloadSource for GgufStoreTypedReader<'_> {
             }
         }
         self.store.read_expert_slice(name, slice_idx)
+    }
+
+    fn moe_slice_byte_len(&self, id: TensorId, expected_rows: usize) -> Option<usize> {
+        self.store
+            .expert_slice_byte_len(self.name(id), expected_rows)
+    }
+
+    fn clone_bg_warm_loader(&self) -> Option<BgMlaSliceLoader> {
+        let store = Arc::clone(self.store);
+        let names: Arc<Vec<String>> = Arc::new(
+            self.contract
+                .tensors
+                .iter()
+                .map(|t| t.name.clone())
+                .collect(),
+        );
+        Some(Arc::new(move |id, slice_idx, expected_rows| {
+            let name = names
+                .get(id.0 as usize)
+                .ok_or_else(|| format!("bg warm: invalid TensorId({})", id.0))?;
+            if let Some(meta) = store.meta(name) {
+                let dim1 = meta.dims.get(1).copied().unwrap_or(1) as usize;
+                if meta.dims.len() == 2 && dim1 > expected_rows && dim1.is_multiple_of(expected_rows)
+                {
+                    return store.read_expert_slice_rows_uncached(name, slice_idx, expected_rows);
+                }
+            }
+            store.read_expert_slice_uncached(name, slice_idx)
+        }))
     }
 
     fn evict_host_3d_slice(&self, id: TensorId, slice_idx: usize) {

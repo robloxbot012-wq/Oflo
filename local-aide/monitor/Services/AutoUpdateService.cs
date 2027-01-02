@@ -262,7 +262,7 @@ public sealed class AutoUpdateService : IDisposable
                 return $"{ver.Major}.{ver.Minor}.{Math.Max(0, ver.Build)}";
         }
         catch { }
-        return "8.9.2";
+        return "8.9.3";
     }
 
     public static string ComputeFileSha256Safe(string? path)
@@ -1568,18 +1568,22 @@ public sealed class AutoUpdateService : IDisposable
         bool isRemoteRole = forcePush
             || cfg.Role == OfloRole.Client
             || (cfg.Role == OfloRole.Cluster && !OfloConfigStore.IsClusterServer(cfg));
-        var candidateIps = BuildOrderedServerCandidateIps(cfg, _activeServerIpProvider?.Invoke());
-        if (!isRemoteRole || cfg.LanHost == null || candidateIps.Count == 0)
+        var effectiveLanHost = cfg.LanHost ?? (forcePush ? cfg.LastKnownLanHost : null);
+        var effectiveCfg = effectiveLanHost != null && cfg.LanHost == null
+            ? cfg with { LanHost = effectiveLanHost }
+            : cfg;
+        var candidateIps = BuildOrderedServerCandidateIps(effectiveCfg, _activeServerIpProvider?.Invoke());
+        if (!isRemoteRole || effectiveLanHost == null || candidateIps.Count == 0)
         {
             UpdatePeerSyncStatus("");
             return new PeerUpdateSyncResult(true, false, false, false, _currentVersion, "", "", "No paired Server PC configured.");
         }
 
-        int monitorPort = cfg.LanHost.MonitorPort > 0 ? cfg.LanHost.MonitorPort : LanStatsServer.DefaultPort;
+        int monitorPort = effectiveLanHost.MonitorPort > 0 ? effectiveLanHost.MonitorPort : LanStatsServer.DefaultPort;
         string primaryHostIp = candidateIps[0];
-        string serverLabel = string.IsNullOrWhiteSpace(cfg.LanHost.HostName)
+        string serverLabel = string.IsNullOrWhiteSpace(effectiveLanHost.HostName)
             ? primaryHostIp
-            : $"{cfg.LanHost.HostName} ({primaryHostIp})";
+            : $"{effectiveLanHost.HostName} ({primaryHostIp})";
 
         var secrets = _configStore.LoadSecrets();
         if (string.IsNullOrWhiteSpace(secrets.PairedHostToken))
@@ -1635,9 +1639,9 @@ public sealed class AutoUpdateService : IDisposable
                 }
             }
 
-            serverLabel = string.IsNullOrWhiteSpace(cfg.LanHost.HostName)
+            serverLabel = string.IsNullOrWhiteSpace(effectiveLanHost.HostName)
                 ? hostIp
-                : $"{cfg.LanHost.HostName} ({hostIp})";
+                : $"{effectiveLanHost.HostName} ({hostIp})";
 
             if (statusRes == null || !statusRes.Ok || statusRes.Data == null)
             {
@@ -1709,9 +1713,9 @@ public sealed class AutoUpdateService : IDisposable
             OfloApiResult<OfloUpdateApplyResponse>? pushRes = null;
             foreach (string pushIp in pushIps)
             {
-                string tryLabel = string.IsNullOrWhiteSpace(cfg.LanHost.HostName)
+                string tryLabel = string.IsNullOrWhiteSpace(effectiveLanHost.HostName)
                     ? pushIp
-                    : $"{cfg.LanHost.HostName} ({pushIp})";
+                    : $"{effectiveLanHost.HostName} ({pushIp})";
                 UpdatePeerSyncStatus($"Pushing Oflo v{_currentVersion} ({bundle.SizeBytes / (1024.0 * 1024.0):0.0} MB) to {tryLabel} over LAN...");
                 pushRes = await _controlClient.PushUpdateArchiveAsync(
                     zipPath: bundle.ZipPath,

@@ -20,8 +20,8 @@
 
 use crate::arch::deepseek41::{
     dsv41_compress_kv_group_f32, dsv41_engram_apply_f32, dsv41_hc_init, dsv41_hc_mix_f32,
-    dsv41_hc_post_f32, dsv41_hc_pre_f32, dsv41_lightning_indexer_select_f32,
-    dsv41_mqa_sinks_and_derope_f32, DeepSeek41LayerKvCache,
+    dsv41_hc_post_f32, dsv41_hc_pre_f32, dsv41_lightning_indexer_select_parallel_f32,
+    dsv41_mqa_sinks_and_derope_parallel_f32, DeepSeek41LayerKvCache,
 };
 use crate::arch::{
     apply_rope_f32, logit_scale_softcap_f32, rms_norm_offset_f32, rms_norm_unweighted_f32,
@@ -97,6 +97,12 @@ pub trait CpuTypedWeightReader {
         _id: TensorId,
     ) -> Result<Option<crate::runtime_std_gpu::LoadedMatrix2d>, String> {
         Ok(None)
+    }
+
+    /// Optional CPU [`oflo_cpu::SpinPool`] for parallelizing compute-heavy CPU stages
+    /// (e.g., 64-head DeepSeek-V4.1 MQA and 32-head ReLU Lightning Indexer).
+    fn cpu_pool(&self) -> Option<&oflo_cpu::SpinPool> {
+        None
     }
 
     /// Optional parallel prefetch hint for routed MoE expert triples `(gate, up, down)` so
@@ -995,7 +1001,7 @@ fn forward_dsv41_layer_range<W: CpuTypedWeightReader>(
         }
         weights.read_1d_f32(d41.attn_sinks, &mut scratch.attn_sinks[..nh])?;
         if let LayerKvState::DeepSeek41(ref raw_c) = state.layers[kv_src_idx] {
-            dsv41_mqa_sinks_and_derope_f32(
+            dsv41_mqa_sinks_and_derope_parallel_f32(
                 &scratch.q_buf[..nh * hd],
                 &raw_c.raw_k[..raw_c.raw_len * hd],
                 pos,
@@ -1007,6 +1013,7 @@ fn forward_dsv41_layer_range<W: CpuTypedWeightReader>(
                 hd,
                 &d41.rope_inv,
                 &mut scratch.attn_ctx[..nh * hd],
+                weights.cpu_pool(),
             );
         }
         let og = d41.o_group_count;
@@ -1492,7 +1499,7 @@ pub(crate) fn forward_dsv41_trunk<W: CpuTypedWeightReader>(
                 let LayerKvState::DeepSeek41(ref kv_src_c) = state.layers[kv_src] else {
                     return Err("invalid kv_src cache".into());
                 };
-                dsv41_lightning_indexer_select_f32(
+                dsv41_lightning_indexer_select_parallel_f32(
                     &scratch.idx_q[..idxh * idxd],
                     &scratch.idx_w[..idxh],
                     &kv_src_c.comp_ik[..n_comp * idxd],
@@ -1510,6 +1517,7 @@ pub(crate) fn forward_dsv41_trunk<W: CpuTypedWeightReader>(
                     &mut scratch.cand_block_scores,
                     &mut cand_out_tmp,
                     &mut topk_tmp,
+                    weights.cpu_pool(),
                 );
             }
             if let LayerKvState::DeepSeek41(ref mut self_c) = state.layers[il] {
@@ -1547,7 +1555,7 @@ pub(crate) fn forward_dsv41_trunk<W: CpuTypedWeightReader>(
                     (None, &[])
                 };
 
-            dsv41_mqa_sinks_and_derope_f32(
+            dsv41_mqa_sinks_and_derope_parallel_f32(
                 &scratch.q_buf[..nh * hd],
                 &raw_c.raw_k[..raw_c.raw_len * hd],
                 pos,
@@ -1559,6 +1567,7 @@ pub(crate) fn forward_dsv41_trunk<W: CpuTypedWeightReader>(
                 hd,
                 &d41.rope_inv,
                 &mut scratch.attn_ctx[..nh * hd],
+                weights.cpu_pool(),
             );
         }
         emit_parity_tap(
@@ -1968,7 +1977,7 @@ pub(crate) fn forward_dsv41_trunk_batch<W: CpuTypedWeightReader>(
                     let LayerKvState::DeepSeek41(ref kv_src_c) = state.layers[kv_src] else {
                         return Err("invalid kv_src cache".into());
                     };
-                    dsv41_lightning_indexer_select_f32(
+                    dsv41_lightning_indexer_select_parallel_f32(
                         &scratch.idx_q[..idxh * idxd],
                         &scratch.idx_w[..idxh],
                         &kv_src_c.comp_ik[..n_comp * idxd],
@@ -1986,6 +1995,7 @@ pub(crate) fn forward_dsv41_trunk_batch<W: CpuTypedWeightReader>(
                         &mut scratch.cand_block_scores,
                         &mut scratch.batch_cand_blocks[ti],
                         &mut scratch.batch_topk[ti],
+                        weights.cpu_pool(),
                     );
                     scratch.batch_cand_layer = Some(il);
                 } else {
@@ -2010,7 +2020,7 @@ pub(crate) fn forward_dsv41_trunk_batch<W: CpuTypedWeightReader>(
                     let LayerKvState::DeepSeek41(ref kv_src_c) = state.layers[kv_src] else {
                         return Err("invalid kv_src cache".into());
                     };
-                    dsv41_lightning_indexer_select_f32(
+                    dsv41_lightning_indexer_select_parallel_f32(
                         &scratch.idx_q[..idxh * idxd],
                         &scratch.idx_w[..idxh],
                         &kv_src_c.comp_ik[..n_comp * idxd],
@@ -2028,6 +2038,7 @@ pub(crate) fn forward_dsv41_trunk_batch<W: CpuTypedWeightReader>(
                         &mut scratch.cand_block_scores,
                         &mut scratch.cand_blocks_scratch,
                         &mut scratch.batch_topk[ti],
+                        weights.cpu_pool(),
                     );
                 }
                 scratch.batch_topk_layer = Some(il);
@@ -2074,7 +2085,7 @@ pub(crate) fn forward_dsv41_trunk_batch<W: CpuTypedWeightReader>(
                 } else {
                     (None, &[])
                 };
-                dsv41_mqa_sinks_and_derope_f32(
+                dsv41_mqa_sinks_and_derope_parallel_f32(
                     &scratch.q_buf[..nh * hd],
                     &raw_c.raw_k[..raw_c.raw_len * hd],
                     pos,
@@ -2086,6 +2097,7 @@ pub(crate) fn forward_dsv41_trunk_batch<W: CpuTypedWeightReader>(
                     hd,
                     &d41.rope_inv,
                     &mut scratch.attn_ctx[..nh * hd],
+                    weights.cpu_pool(),
                 );
             }
 

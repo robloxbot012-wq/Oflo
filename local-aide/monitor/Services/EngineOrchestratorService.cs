@@ -181,6 +181,19 @@ public sealed class EngineOrchestratorService : IDisposable
             ? userProfileOverride
             : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
 
+        // When running from the unified single-file Oflo.exe (with embedded Rust binaries)
+        // without an explicit test/repo override, prefer the freshly extracted ~/local-aide/bin/oflo-mcp.exe
+        // so the running Oflo.exe always launches its own matching native binaries.
+        if (string.IsNullOrWhiteSpace(repoRootOverride)
+            && string.IsNullOrWhiteSpace(userProfileOverride)
+            && BundledBinariesService.HasEmbeddedBinaries()
+            && !string.IsNullOrWhiteSpace(userProfile))
+        {
+            string bundledMcp = Path.Combine(userProfile, "local-aide", "bin", "oflo-mcp.exe");
+            if (File.Exists(bundledMcp))
+                return Path.GetFullPath(bundledMcp);
+        }
+
         var candidates = new List<string>();
 
         string? repoRoot = !string.IsNullOrWhiteSpace(repoRootOverride)

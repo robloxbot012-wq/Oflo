@@ -1071,12 +1071,25 @@ pub fn apply_rope_f32(
         return;
     }
 
+    // Hoist trig / YaRN frequency evaluation out of `for h in 0..num_heads` (64x fewer trig
+    // calls on 64-head architectures like DeepSeek-V4.1 while preserving bit-exact f64 angles).
+    let mut sincos_stack = [(0.0_f64, 0.0_f64); 128];
+    let sincos_heap: Vec<(f64, f64)>;
+    let sincos: &[(f64, f64)] = if half <= sincos_stack.len() {
+        for (i, slot) in sincos_stack[..half].iter_mut().enumerate() {
+            *slot = spec.pair_sincos(pos, i);
+        }
+        &sincos_stack[..half]
+    } else {
+        sincos_heap = (0..half).map(|i| spec.pair_sincos(pos, i)).collect();
+        &sincos_heap
+    };
+
     for h in 0..num_heads {
         let head = &mut vec[h * head_dim..(h + 1) * head_dim];
         match spec.pairing {
             RopePairing::Normal => {
-                for i in 0..half {
-                    let (sin_t, cos_t) = spec.pair_sincos(pos, i);
+                for (i, &(sin_t, cos_t)) in sincos.iter().enumerate() {
                     let i0 = spec.rope_offset + 2 * i;
                     let i1 = i0 + 1;
                     let x0 = head[i0] as f64;
@@ -1086,8 +1099,7 @@ pub fn apply_rope_f32(
                 }
             }
             RopePairing::NeoX | RopePairing::IMRoPe => {
-                for i in 0..half {
-                    let (sin_t, cos_t) = spec.pair_sincos(pos, i);
+                for (i, &(sin_t, cos_t)) in sincos.iter().enumerate() {
                     let i0 = spec.rope_offset + i;
                     let i1 = i0 + half;
                     let x0 = head[i0] as f64;

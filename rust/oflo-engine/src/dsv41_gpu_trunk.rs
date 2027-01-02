@@ -24,8 +24,9 @@ use crate::runtime_cpu_typed::CpuTypedWeightReader;
 use crate::runtime_std_gpu::GpuPreloadSource;
 use oflo_cuda::{
     CudaContext, CudaDeviceBuffer, CudaDevicePtr, CudaStreamHandle, KernelDispatcher,
-    OfloActivationDtype, OfloGemvDesc, OfloQuantFormat, OfloWeightLayout,
+    OfloActivationDtype, OfloGemvDesc, OfloQuantFormat, OfloWeightLayout, PinnedHostBuffer,
 };
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::ops::Range;
@@ -115,6 +116,8 @@ struct BufferCapacities {
     hc_mixes: usize,
     router_logits: usize,
     vocab_size: usize,
+    idx_q: usize,
+    idx_w: usize,
 }
 
 impl BufferCapacities {
@@ -136,6 +139,8 @@ impl BufferCapacities {
         let mut max_expert_dim = 1usize;
         let mut max_top_k = 1usize;
         let mut max_experts = 1usize;
+        let mut idx_q = 1usize;
+        let mut idx_w = 1usize;
 
         for layer in &contract.layers {
             match &layer.mixer {
@@ -146,6 +151,8 @@ impl BufferCapacities {
                     kv_dim = kv_dim.max(d.head_dim);
                     attn_ctx = attn_ctx.max(q_dim);
                     wo_a_out = wo_a_out.max(d.o_group_count.saturating_mul(d.o_lora_rank));
+                    idx_q = idx_q.max(d.indexer_n_head.saturating_mul(d.indexer_head_size));
+                    idx_w = idx_w.max(d.indexer_n_head);
                     for hc_id in [d.hc_attn_fn, d.hc_ffn_fn] {
                         if let Some(&rows) = contract.tensor(hc_id).dims.get(1) {
                             hc_mixes = hc_mixes.max(rows as usize);
@@ -222,6 +229,8 @@ impl BufferCapacities {
             hc_mixes,
             router_logits: max_experts.max(1),
             vocab_size: contract.vocab_size.max(1),
+            idx_q: idx_q.max(1),
+            idx_w: idx_w.max(1),
         }
     }
 
@@ -233,6 +242,10 @@ impl BufferCapacities {
             align16(self.q_lora * 4),        // d_q_latent_norm
             align16(self.q_full * 4),        // d_q_full
             align16(self.kv_dim * 4),        // d_kv
+            align16(self.kv_dim * 4),        // d_comp_kv
+            align16(self.kv_dim * 4),        // d_comp_score
+            align16(self.idx_q * 4),         // d_idx_q
+            align16(self.idx_w * 4),         // d_idx_w
             align16(self.attn_ctx * 4),      // d_attn_ctx
             align16(self.wo_a_out * 4),      // d_wo_a_out
             align16(self.d_emb * 4),         // d_proj_out
@@ -248,6 +261,23 @@ impl BufferCapacities {
             .iter()
             .fold(0u64, |acc, &b| acc.saturating_add(b as u64))
     }
+
+    fn pinned_h2d_bytes(&self) -> usize {
+        let hc_plus_hidden = align16(self.hc_flat * 4) + align16(self.d_emb * 4) * 2;
+        hc_plus_hidden.max(align16(self.attn_ctx * 4))
+    }
+
+    fn pinned_d2h_bytes(&self) -> usize {
+        let fused_qkv = align16(self.hc_mixes * 4)
+            + align16(self.d_emb * 4)
+            + align16(self.q_full * 4)
+            + align16(self.kv_dim * 4) * 3
+            + align16(self.q_lora * 4)
+            + align16(self.idx_q * 4)
+            + align16(self.idx_w * 4)
+            + align16(self.router_logits * 4);
+        fused_qkv.max(align16(self.vocab_size * 4))
+    }
 }
 
 /// Pre-allocated GDDR7 VRAM activation buffers and 1D RMSNorm weight cache for zero-spill,
@@ -261,6 +291,10 @@ pub(crate) struct Dsv41GpuDeviceBuffers {
     pub(crate) d_q_latent_norm: CudaDeviceBuffer,
     pub(crate) d_q_full: CudaDeviceBuffer,
     pub(crate) d_kv: CudaDeviceBuffer,
+    pub(crate) d_comp_kv: CudaDeviceBuffer,
+    pub(crate) d_comp_score: CudaDeviceBuffer,
+    pub(crate) d_idx_q: CudaDeviceBuffer,
+    pub(crate) d_idx_w: CudaDeviceBuffer,
     pub(crate) d_attn_ctx: CudaDeviceBuffer,
     pub(crate) d_wo_a_out: CudaDeviceBuffer,
     pub(crate) d_proj_out: CudaDeviceBuffer,
@@ -271,6 +305,9 @@ pub(crate) struct Dsv41GpuDeviceBuffers {
     pub(crate) d_hc_mixes: CudaDeviceBuffer,
     pub(crate) d_router_logits: CudaDeviceBuffer,
     pub(crate) d_logits: CudaDeviceBuffer,
+    pinned_h2d: RefCell<Option<PinnedHostBuffer>>,
+    pinned_d2h: RefCell<Option<PinnedHostBuffer>>,
+    h2d_cursor: Cell<usize>,
     pub(crate) norm_weights_1d: HashMap<TensorId, CudaDeviceBuffer>,
     caps: BufferCapacities,
     scratch_vram_bytes: u64,
@@ -305,6 +342,13 @@ impl Dsv41GpuDeviceBuffers {
                 .map_err(|e| format!("Dsv41GpuDeviceBuffers alloc {label} ({bytes} B): {e}"))
         };
 
+        let pinned_h2d =
+            PinnedHostBuffer::alloc_cached_devicemap(Arc::clone(&ctx), caps.pinned_h2d_bytes())
+                .ok();
+        let pinned_d2h =
+            PinnedHostBuffer::alloc_cached_devicemap(Arc::clone(&ctx), caps.pinned_d2h_bytes())
+                .ok();
+
         Ok(Self {
             d_hidden: alloc(caps.d_emb, "d_hidden")?,
             d_normed: alloc(caps.d_emb, "d_normed")?,
@@ -312,6 +356,10 @@ impl Dsv41GpuDeviceBuffers {
             d_q_latent_norm: alloc(caps.q_lora, "d_q_latent_norm")?,
             d_q_full: alloc(caps.q_full, "d_q_full")?,
             d_kv: alloc(caps.kv_dim, "d_kv")?,
+            d_comp_kv: alloc(caps.kv_dim, "d_comp_kv")?,
+            d_comp_score: alloc(caps.kv_dim, "d_comp_score")?,
+            d_idx_q: alloc(caps.idx_q, "d_idx_q")?,
+            d_idx_w: alloc(caps.idx_w, "d_idx_w")?,
             d_attn_ctx: alloc(caps.attn_ctx, "d_attn_ctx")?,
             d_wo_a_out: alloc(caps.wo_a_out, "d_wo_a_out")?,
             d_proj_out: alloc(caps.d_emb, "d_proj_out")?,
@@ -322,6 +370,9 @@ impl Dsv41GpuDeviceBuffers {
             d_hc_mixes: alloc(caps.hc_mixes, "d_hc_mixes")?,
             d_router_logits: alloc(caps.router_logits, "d_router_logits")?,
             d_logits: alloc(caps.vocab_size, "d_logits")?,
+            pinned_h2d: RefCell::new(pinned_h2d),
+            pinned_d2h: RefCell::new(pinned_d2h),
+            h2d_cursor: Cell::new(0),
             norm_weights_1d: HashMap::new(),
             caps,
             scratch_vram_bytes,
@@ -495,7 +546,7 @@ impl Dsv41GpuDeviceBuffers {
         )?;
 
         if let Some(n) = normed {
-            h2d_f32_async(ctx, self.d_normed.dev_ptr(), self.caps.d_emb, n, stream)?;
+            self.upload_f32_async(ctx, self.d_normed.dev_ptr(), self.caps.d_emb, n, stream)?;
         }
 
         self.enqueue_qkv_kernels(
@@ -519,7 +570,7 @@ impl Dsv41GpuDeviceBuffers {
                 q_latent_norm_out,
             ),
         ];
-        download_and_sync(ctx, stream, &mut downloads, host_syncs)
+        self.download_and_sync_pinned(ctx, stream, &mut downloads, host_syncs)
     }
 
     /// Fused pre-attention RMSNorm + Q+KV projection chain in **1** host sync:
@@ -548,36 +599,176 @@ impl Dsv41GpuDeviceBuffers {
         q_latent_norm_out: &mut [f32],
         host_syncs: Option<&AtomicU64>,
     ) -> Result<(), String> {
-        let d_in = hidden.len();
-        if d_in == 0 || d_in > self.caps.d_emb || d_in != wq_a.cols as usize {
-            return Err(format!(
-                "run_attn_norm_and_qkv_proj_chain_gpu: hidden.len()={d_in} invalid (wq_a.cols={}, cap={})",
-                wq_a.cols, self.caps.d_emb
-            ));
-        }
-        if let Some(ref n_out) = normed_out {
-            if n_out.len() != d_in {
-                return Err(format!(
-                    "run_attn_norm_and_qkv_proj_chain_gpu: normed_out.len()={} != d_in={d_in}",
-                    n_out.len()
-                ));
-            }
-        }
-        // Validate ALL norm weights and QKV shapes BEFORE queuing any GPU work or DMA.
-        let attn_norm_w = self.require_norm_weight_1d(attn_norm_id, d_in, "attn_norm")?;
-        let (q_a_norm_ptr, kv_norm_ptr) = self.validate_qkv_inputs(
+        self.run_hc_and_attn_qkv_chain_gpu(
+            ctx,
+            dispatcher,
+            stream,
             None,
+            hidden,
+            attn_norm_id,
+            attn_norm_spec,
             wq_a,
             q_a_norm_id,
             wq_b,
             wkv,
             kv_norm_id,
+            rms_eps,
+            None,
+            None,
+            None,
+            None,
+            normed_out,
             q_buf_out,
             k_buf_out,
-            q_latent_norm_out,
-        )?;
+            Some(q_latent_norm_out),
+            host_syncs,
+        )
+    }
 
-        h2d_f32_async(
+    /// Mega-fused DeepSeek-V4.1 attention-side GPU batch in **1** single `cuStreamSynchronize`:
+    ///
+    /// Executes all data-independent & chained projections back-to-back on `stream`:
+    /// 1. Optional `hc_attn_fn(unweighted_rmsnorm(hc_streams))` -> `hc_mixes_out`
+    /// 2. `attn_norm(hidden) -> d_normed`
+    /// 3. `wq_a -> rmsnorm(q_a_norm) -> d_q_latent_norm -> wq_b -> d_q_full`
+    /// 4. `wkv -> rmsnorm(kv_norm) -> d_kv`
+    /// 5. Optional `comp_wkv(d_normed -> d_comp_kv)` + `comp_wgate(d_normed -> d_comp_score)`
+    /// 6. Optional `indexer_attn_q_b(d_q_latent_norm -> d_idx_q)` + `indexer_proj(d_normed -> d_idx_w)`
+    ///
+    /// Collapses up to 11 GPU kernels (previously 4 separate WDDM syncs + 4 H2D uploads) into
+    /// ONE pinned-DMA round trip while preserving exact FP32 execution order and 0-ULP parity.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(crate) fn run_hc_and_attn_qkv_chain_gpu(
+        &self,
+        ctx: &CudaContext,
+        dispatcher: &KernelDispatcher,
+        stream: CudaStreamHandle,
+        hc_opt: Option<(&[f32], Dsv41GpuMatrixRef, &mut [f32])>,
+        hidden: &[f32],
+        attn_norm_id: TensorId,
+        attn_norm_spec: NormSpec,
+        wq_a: Dsv41GpuMatrixRef,
+        q_a_norm_id: TensorId,
+        wq_b: Dsv41GpuMatrixRef,
+        wkv: Dsv41GpuMatrixRef,
+        kv_norm_id: TensorId,
+        rms_eps: f32,
+        comp_wkv_opt: Option<(Dsv41GpuMatrixRef, &mut [f32])>,
+        comp_wgate_opt: Option<(Dsv41GpuMatrixRef, &mut [f32])>,
+        idx_q_opt: Option<(Dsv41GpuMatrixRef, &mut [f32])>,
+        idx_w_opt: Option<(Dsv41GpuMatrixRef, &mut [f32])>,
+        normed_out: Option<&mut [f32]>,
+        q_buf_out: &mut [f32],
+        k_buf_out: &mut [f32],
+        q_latent_norm_out: Option<&mut [f32]>,
+        host_syncs: Option<&AtomicU64>,
+    ) -> Result<(), String> {
+        let d_in = hidden.len();
+        let ql = wq_a.rows as usize;
+        if d_in == 0 || d_in > self.caps.d_emb || d_in != wq_a.cols as usize {
+            return Err(format!(
+                "run_hc_and_attn_qkv_chain_gpu: hidden.len()={d_in} invalid (wq_a.cols={}, cap={})",
+                wq_a.cols, self.caps.d_emb
+            ));
+        }
+        if let Some((hc_streams, hc_fn, ref hc_out)) = hc_opt {
+            let hc_dim = hc_streams.len();
+            let n_mix = hc_fn.rows as usize;
+            if hc_dim == 0 || hc_dim > self.caps.hc_flat || hc_fn.cols as usize != hc_dim {
+                return Err(format!(
+                    "run_hc_and_attn_qkv_chain_gpu: hc_streams.len()={hc_dim} != hc_fn.cols={}",
+                    hc_fn.cols
+                ));
+            }
+            if n_mix == 0 || n_mix > self.caps.hc_mixes || hc_out.len() != n_mix {
+                return Err(format!(
+                    "run_hc_and_attn_qkv_chain_gpu: hc_out.len()={} != hc_fn.rows={n_mix}",
+                    hc_out.len()
+                ));
+            }
+        }
+        if let Some((cw, ref out)) = comp_wkv_opt {
+            if cw.cols as usize != d_in || out.len() != cw.rows as usize || out.len() > self.caps.kv_dim {
+                return Err("run_hc_and_attn_qkv_chain_gpu: invalid comp_wkv shape".to_string());
+            }
+        }
+        if let Some((cg, ref out)) = comp_wgate_opt {
+            if cg.cols as usize != d_in || out.len() != cg.rows as usize || out.len() > self.caps.kv_dim {
+                return Err("run_hc_and_attn_qkv_chain_gpu: invalid comp_wgate shape".to_string());
+            }
+        }
+        if let Some((iq, ref out)) = idx_q_opt {
+            if iq.cols as usize != ql || out.len() != iq.rows as usize || out.len() > self.caps.idx_q {
+                return Err("run_hc_and_attn_qkv_chain_gpu: invalid idx_q shape".to_string());
+            }
+        }
+        if let Some((iw, ref out)) = idx_w_opt {
+            if iw.cols as usize != d_in || out.len() != iw.rows as usize || out.len() > self.caps.idx_w {
+                return Err("run_hc_and_attn_qkv_chain_gpu: invalid idx_w shape".to_string());
+            }
+        }
+        if let Some(ref n_out) = normed_out {
+            if n_out.len() != d_in {
+                return Err(format!(
+                    "run_hc_and_attn_qkv_chain_gpu: normed_out.len()={} != d_in={d_in}",
+                    n_out.len()
+                ));
+            }
+        }
+        if let Some(ref ql_out) = q_latent_norm_out {
+            if ql_out.len() != ql {
+                return Err(format!(
+                    "run_hc_and_attn_qkv_chain_gpu: q_latent_norm_out.len()={} != ql={ql}",
+                    ql_out.len()
+                ));
+            }
+        }
+
+        let attn_norm_w = self.require_norm_weight_1d(attn_norm_id, d_in, "attn_norm")?;
+        let q_a_norm_w = self.require_norm_weight_1d(q_a_norm_id, ql, "q_a_norm")?;
+        let hd = wkv.rows as usize;
+        if wkv.cols as usize != d_in
+            || wq_b.cols as usize != ql
+            || q_buf_out.len() != wq_b.rows as usize
+            || k_buf_out.len() != hd
+        {
+            return Err("run_hc_and_attn_qkv_chain_gpu: QKV shape mismatch".to_string());
+        }
+        let kv_norm_w = self.require_norm_weight_1d(kv_norm_id, hd, "kv_norm")?;
+
+        let hc_out_opt = if let Some((hc_streams, hc_fn, hc_out)) = hc_opt {
+            self.upload_f32_async(
+                ctx,
+                self.d_hc_flat.dev_ptr(),
+                self.caps.hc_flat,
+                hc_streams,
+                stream,
+            )?;
+            launch_rmsnorm_1d(
+                dispatcher,
+                stream,
+                self.d_hc_flat.dev_ptr(),
+                CudaDevicePtr::null(),
+                self.d_hc_flat.dev_ptr(),
+                hc_fn.cols,
+                rms_eps,
+                0.0,
+            )?;
+            launch_gemv(
+                dispatcher,
+                stream,
+                hc_fn,
+                self.d_hc_flat.dev_ptr(),
+                self.d_hc_mixes.dev_ptr(),
+                false,
+                1.0,
+            )?;
+            Some(hc_out)
+        } else {
+            None
+        };
+
+        self.upload_f32_async(
             ctx,
             self.d_hidden.dev_ptr(),
             self.caps.d_emb,
@@ -598,37 +789,99 @@ impl Dsv41GpuDeviceBuffers {
             dispatcher,
             stream,
             wq_a,
-            q_a_norm_ptr,
+            q_a_norm_w.dev_ptr(),
             wq_b,
             wkv,
-            kv_norm_ptr,
+            kv_norm_w.dev_ptr(),
             rms_eps,
         )?;
 
-        if let Some(n_out) = normed_out {
-            let mut downloads = [
-                (self.d_normed.dev_ptr(), self.caps.d_emb, n_out),
-                (self.d_q_full.dev_ptr(), self.caps.q_full, q_buf_out),
-                (self.d_kv.dev_ptr(), self.caps.kv_dim, k_buf_out),
-                (
-                    self.d_q_latent_norm.dev_ptr(),
-                    self.caps.q_lora,
-                    q_latent_norm_out,
-                ),
-            ];
-            download_and_sync(ctx, stream, &mut downloads, host_syncs)
+        let comp_kv_out_opt = if let Some((cw, out)) = comp_wkv_opt {
+            launch_gemv(
+                dispatcher,
+                stream,
+                cw,
+                self.d_normed.dev_ptr(),
+                self.d_comp_kv.dev_ptr(),
+                false,
+                1.0,
+            )?;
+            Some(out)
         } else {
-            let mut downloads = [
-                (self.d_q_full.dev_ptr(), self.caps.q_full, q_buf_out),
-                (self.d_kv.dev_ptr(), self.caps.kv_dim, k_buf_out),
-                (
-                    self.d_q_latent_norm.dev_ptr(),
-                    self.caps.q_lora,
-                    q_latent_norm_out,
-                ),
-            ];
-            download_and_sync(ctx, stream, &mut downloads, host_syncs)
+            None
+        };
+        let comp_score_out_opt = if let Some((cg, out)) = comp_wgate_opt {
+            launch_gemv(
+                dispatcher,
+                stream,
+                cg,
+                self.d_normed.dev_ptr(),
+                self.d_comp_score.dev_ptr(),
+                false,
+                1.0,
+            )?;
+            Some(out)
+        } else {
+            None
+        };
+        let idx_q_out_opt = if let Some((iq, out)) = idx_q_opt {
+            launch_gemv(
+                dispatcher,
+                stream,
+                iq,
+                self.d_q_latent_norm.dev_ptr(),
+                self.d_idx_q.dev_ptr(),
+                false,
+                1.0,
+            )?;
+            Some(out)
+        } else {
+            None
+        };
+        let idx_w_out_opt = if let Some((iw, out)) = idx_w_opt {
+            launch_gemv(
+                dispatcher,
+                stream,
+                iw,
+                self.d_normed.dev_ptr(),
+                self.d_idx_w.dev_ptr(),
+                false,
+                1.0,
+            )?;
+            Some(out)
+        } else {
+            None
+        };
+
+        let mut downloads: Vec<(CudaDevicePtr, usize, &mut [f32])> = Vec::with_capacity(9);
+        if let Some(hc_out) = hc_out_opt {
+            downloads.push((self.d_hc_mixes.dev_ptr(), self.caps.hc_mixes, hc_out));
         }
+        if let Some(n_out) = normed_out {
+            downloads.push((self.d_normed.dev_ptr(), self.caps.d_emb, n_out));
+        }
+        downloads.push((self.d_q_full.dev_ptr(), self.caps.q_full, q_buf_out));
+        downloads.push((self.d_kv.dev_ptr(), self.caps.kv_dim, k_buf_out));
+        if let Some(ql_out) = q_latent_norm_out {
+            downloads.push((
+                self.d_q_latent_norm.dev_ptr(),
+                self.caps.q_lora,
+                ql_out,
+            ));
+        }
+        if let Some(out) = comp_kv_out_opt {
+            downloads.push((self.d_comp_kv.dev_ptr(), self.caps.kv_dim, out));
+        }
+        if let Some(out) = comp_score_out_opt {
+            downloads.push((self.d_comp_score.dev_ptr(), self.caps.kv_dim, out));
+        }
+        if let Some(out) = idx_q_out_opt {
+            downloads.push((self.d_idx_q.dev_ptr(), self.caps.idx_q, out));
+        }
+        if let Some(out) = idx_w_out_opt {
+            downloads.push((self.d_idx_w.dev_ptr(), self.caps.idx_w, out));
+        }
+        self.download_and_sync_pinned(ctx, stream, &mut downloads, host_syncs)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -829,7 +1082,7 @@ impl Dsv41GpuDeviceBuffers {
             ));
         }
 
-        h2d_f32_async(
+        self.upload_f32_async(
             ctx,
             self.d_attn_ctx.dev_ptr(),
             self.caps.attn_ctx,
@@ -860,7 +1113,7 @@ impl Dsv41GpuDeviceBuffers {
         )?;
 
         let mut downloads = [(self.d_proj_out.dev_ptr(), self.caps.d_emb, proj_out)];
-        download_and_sync(ctx, stream, &mut downloads, host_syncs)
+        self.download_and_sync_pinned(ctx, stream, &mut downloads, host_syncs)
     }
 
     /// Chained zero-intermediate-sync shared expert (or split dense FFN) sublayer:
@@ -933,7 +1186,7 @@ impl Dsv41GpuDeviceBuffers {
         }
 
         if let Some(n) = normed {
-            h2d_f32_async(ctx, self.d_normed.dev_ptr(), self.caps.d_emb, n, stream)?;
+            self.upload_f32_async(ctx, self.d_normed.dev_ptr(), self.caps.d_emb, n, stream)?;
         }
 
         launch_gemv(
@@ -979,7 +1232,7 @@ impl Dsv41GpuDeviceBuffers {
 
         if let Some(out) = download_out {
             let mut downloads = [(self.d_ffn_acc.dev_ptr(), self.caps.d_emb, out)];
-            download_and_sync(ctx, stream, &mut downloads, host_syncs)?;
+            self.download_and_sync_pinned(ctx, stream, &mut downloads, host_syncs)?;
         }
         Ok(())
     }
@@ -1022,7 +1275,7 @@ impl Dsv41GpuDeviceBuffers {
         if experts.is_empty() {
             if accumulate_into_d_ffn_acc {
                 let mut downloads = [(self.d_ffn_acc.dev_ptr(), self.caps.d_emb, ffn_acc_out)];
-                return download_and_sync(ctx, stream, &mut downloads, host_syncs);
+                return self.download_and_sync_pinned(ctx, stream, &mut downloads, host_syncs);
             }
             ffn_acc_out.fill(0.0);
             return Ok(());
@@ -1135,7 +1388,7 @@ impl Dsv41GpuDeviceBuffers {
         }
 
         let mut downloads = [(self.d_ffn_acc.dev_ptr(), self.caps.d_emb, ffn_acc_out)];
-        download_and_sync(ctx, stream, &mut downloads, host_syncs)
+        self.download_and_sync_pinned(ctx, stream, &mut downloads, host_syncs)
     }
 
     /// Chained zero-intermediate-sync final RMSNorm + LM head (+ optional logit scale / softcap):
@@ -1190,7 +1443,7 @@ impl Dsv41GpuDeviceBuffers {
         // `oflo_logit_scale_softcap_f32` on GPU (or CPU fallback after download).
         let gemv_scale = if !needs_softcap { eff_scale } else { 1.0 };
 
-        h2d_f32_async(
+        self.upload_f32_async(
             ctx,
             self.d_hidden.dev_ptr(),
             self.caps.d_emb,
@@ -1244,7 +1497,7 @@ impl Dsv41GpuDeviceBuffers {
             self.caps.vocab_size,
             &mut *logits_out,
         )];
-        download_and_sync(ctx, stream, &mut downloads, host_syncs)?;
+        self.download_and_sync_pinned(ctx, stream, &mut downloads, host_syncs)?;
 
         if apply_softcap_cpu {
             logit_scale_softcap_f32(logits_out, logit_scale, final_logit_softcap);
@@ -1285,7 +1538,7 @@ impl Dsv41GpuDeviceBuffers {
             ));
         }
 
-        h2d_f32_async(
+        self.upload_f32_async(
             ctx,
             self.d_hc_flat.dev_ptr(),
             self.caps.hc_flat,
@@ -1313,7 +1566,7 @@ impl Dsv41GpuDeviceBuffers {
             1.0,
         )?;
         let mut downloads = [(self.d_hc_mixes.dev_ptr(), self.caps.hc_mixes, hc_mixes_out)];
-        download_and_sync(ctx, stream, &mut downloads, host_syncs)
+        self.download_and_sync_pinned(ctx, stream, &mut downloads, host_syncs)
     }
 
     /// Chained GPU pre-FFN RMSNorm + MoE router projection in **1** host sync:
@@ -1337,25 +1590,70 @@ impl Dsv41GpuDeviceBuffers {
         normed_out: Option<&mut [f32]>,
         host_syncs: Option<&AtomicU64>,
     ) -> Result<(), String> {
+        self.run_hc_and_ffn_router_gpu(
+            ctx,
+            dispatcher,
+            stream,
+            None,
+            hidden,
+            ffn_norm_id,
+            ffn_norm_spec,
+            router_w,
+            ffn_norm_spec.eps,
+            router_logits_out,
+            normed_out,
+            host_syncs,
+        )
+    }
+
+    /// Mega-fused FFN-side mHC mix (`hc_ffn_fn`) + `ffn_norm` + MoE `router_w` in **1** single
+    /// `cuStreamSynchronize` (eliminates 40 WDDM syncs/token on DeepSeek-V4.1 while leaving
+    /// `d_normed` hot in GDDR7 VRAM for downstream GPU shared + routed MoE experts!).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(crate) fn run_hc_and_ffn_router_gpu(
+        &self,
+        ctx: &CudaContext,
+        dispatcher: &KernelDispatcher,
+        stream: CudaStreamHandle,
+        hc_opt: Option<(&[f32], Dsv41GpuMatrixRef, &mut [f32])>,
+        hidden: &[f32],
+        ffn_norm_id: TensorId,
+        ffn_norm_spec: NormSpec,
+        router_w: Dsv41GpuMatrixRef,
+        hc_rms_eps: f32,
+        router_logits_out: &mut [f32],
+        normed_out: Option<&mut [f32]>,
+        host_syncs: Option<&AtomicU64>,
+    ) -> Result<(), String> {
         let d_emb = hidden.len();
         let n_exp = router_w.rows as usize;
         if d_emb == 0 || d_emb > self.caps.d_emb || router_w.cols as usize != d_emb {
             return Err(format!(
-                "run_ffn_norm_and_router_gpu: hidden.len()={d_emb} != router_w.cols={} (cap={})",
+                "run_hc_and_ffn_router_gpu: hidden.len()={d_emb} != router_w.cols={} (cap={})",
                 router_w.cols, self.caps.d_emb
             ));
         }
         if n_exp == 0 || n_exp > self.caps.router_logits || router_logits_out.len() != n_exp {
             return Err(format!(
-                "run_ffn_norm_and_router_gpu: router_logits_out.len()={} != router_w.rows={n_exp} (cap={})",
+                "run_hc_and_ffn_router_gpu: router_logits_out.len()={} != router_w.rows={n_exp} (cap={})",
                 router_logits_out.len(),
                 self.caps.router_logits
             ));
         }
+        if let Some((hc_streams, hc_fn, ref hc_out)) = hc_opt {
+            let hc_dim = hc_streams.len();
+            let n_mix = hc_fn.rows as usize;
+            if hc_dim == 0 || hc_dim > self.caps.hc_flat || hc_fn.cols as usize != hc_dim {
+                return Err("run_hc_and_ffn_router_gpu: invalid hc_streams shape".to_string());
+            }
+            if n_mix == 0 || n_mix > self.caps.hc_mixes || hc_out.len() != n_mix {
+                return Err("run_hc_and_ffn_router_gpu: invalid hc_out shape".to_string());
+            }
+        }
         if let Some(ref n_out) = normed_out {
             if n_out.len() != d_emb {
                 return Err(format!(
-                    "run_ffn_norm_and_router_gpu: normed_out.len()={} != d_emb={d_emb}",
+                    "run_hc_and_ffn_router_gpu: normed_out.len()={} != d_emb={d_emb}",
                     n_out.len()
                 ));
             }
@@ -1363,7 +1661,39 @@ impl Dsv41GpuDeviceBuffers {
 
         let ffn_norm_w = self.require_norm_weight_1d(ffn_norm_id, d_emb, "ffn_norm")?;
 
-        h2d_f32_async(
+        let hc_out_opt = if let Some((hc_streams, hc_fn, hc_out)) = hc_opt {
+            self.upload_f32_async(
+                ctx,
+                self.d_hc_flat.dev_ptr(),
+                self.caps.hc_flat,
+                hc_streams,
+                stream,
+            )?;
+            launch_rmsnorm_1d(
+                dispatcher,
+                stream,
+                self.d_hc_flat.dev_ptr(),
+                CudaDevicePtr::null(),
+                self.d_hc_flat.dev_ptr(),
+                hc_fn.cols,
+                hc_rms_eps,
+                0.0,
+            )?;
+            launch_gemv(
+                dispatcher,
+                stream,
+                hc_fn,
+                self.d_hc_flat.dev_ptr(),
+                self.d_hc_mixes.dev_ptr(),
+                false,
+                1.0,
+            )?;
+            Some(hc_out)
+        } else {
+            None
+        };
+
+        self.upload_f32_async(
             ctx,
             self.d_hidden.dev_ptr(),
             self.caps.d_emb,
@@ -1389,24 +1719,20 @@ impl Dsv41GpuDeviceBuffers {
             false,
             1.0,
         )?;
-        if let Some(n_out) = normed_out {
-            let mut downloads = [
-                (
-                    self.d_router_logits.dev_ptr(),
-                    self.caps.router_logits,
-                    router_logits_out,
-                ),
-                (self.d_normed.dev_ptr(), self.caps.d_emb, n_out),
-            ];
-            download_and_sync(ctx, stream, &mut downloads, host_syncs)
-        } else {
-            let mut downloads = [(
-                self.d_router_logits.dev_ptr(),
-                self.caps.router_logits,
-                router_logits_out,
-            )];
-            download_and_sync(ctx, stream, &mut downloads, host_syncs)
+
+        let mut downloads: Vec<(CudaDevicePtr, usize, &mut [f32])> = Vec::with_capacity(3);
+        if let Some(hc_out) = hc_out_opt {
+            downloads.push((self.d_hc_mixes.dev_ptr(), self.caps.hc_mixes, hc_out));
         }
+        downloads.push((
+            self.d_router_logits.dev_ptr(),
+            self.caps.router_logits,
+            router_logits_out,
+        ));
+        if let Some(n_out) = normed_out {
+            downloads.push((self.d_normed.dev_ptr(), self.caps.d_emb, n_out));
+        }
+        self.download_and_sync_pinned(ctx, stream, &mut downloads, host_syncs)
     }
 
     /// Standalone GPU MoE router projection leaving `d_normed` resident in GDDR7 VRAM for
@@ -1447,7 +1773,7 @@ impl Dsv41GpuDeviceBuffers {
         }
 
         if let Some(n) = normed {
-            h2d_f32_async(ctx, self.d_normed.dev_ptr(), self.caps.d_emb, n, stream)?;
+            self.upload_f32_async(ctx, self.d_normed.dev_ptr(), self.caps.d_emb, n, stream)?;
         }
         launch_gemv(
             dispatcher,
@@ -1463,7 +1789,152 @@ impl Dsv41GpuDeviceBuffers {
             self.caps.router_logits,
             router_logits_out,
         )];
-        download_and_sync(ctx, stream, &mut downloads, host_syncs)
+        self.download_and_sync_pinned(ctx, stream, &mut downloads, host_syncs)
+    }
+
+    /// True zero-bounce pinned-host async H2D upload (bump-allocated within `pinned_h2d` until
+    /// the next [`Self::download_and_sync_pinned`] resets the cursor; falls back to pageable if
+    /// pinned host memory is unavailable or insufficient).
+    fn upload_f32_async(
+        &self,
+        ctx: &CudaContext,
+        dst: CudaDevicePtr,
+        dst_cap_elems: usize,
+        src: &[f32],
+        stream: CudaStreamHandle,
+    ) -> Result<(), String> {
+        if src.len() > dst_cap_elems {
+            return Err(format!(
+                "dsv41_gpu_trunk upload_f32_async: src len {} > dst cap {}",
+                src.len(),
+                dst_cap_elems
+            ));
+        }
+        if src.is_empty() {
+            return Ok(());
+        }
+        let byte_len = src.len().saturating_mul(4);
+        let aligned = align16(byte_len);
+        if let Ok(pinned_guard) = self.pinned_h2d.try_borrow() {
+            if let Some(ref pinned) = *pinned_guard {
+                let off = self.h2d_cursor.get();
+                if off.saturating_add(aligned) <= pinned.len() {
+                    self.h2d_cursor.set(off + aligned);
+                    // SAFETY: `[off .. off + byte_len]` lies inside `pinned` and is never
+                    // overwritten until `h2d_cursor` resets after `cuStreamSynchronize`.
+                    let stage_ptr = unsafe { pinned.host_ptr().add(off) };
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(src.as_ptr() as *const u8, stage_ptr, byte_len);
+                    }
+                    ctx.make_current()
+                        .map_err(|e| format!("make_current: {e}"))?;
+                    return ctx
+                        .driver()
+                        .check("cuMemcpyHtoDAsync_v2", unsafe {
+                            (ctx.driver().cu_memcpy_htod_async_v2)(
+                                dst.as_raw(),
+                                stage_ptr as *const c_void,
+                                byte_len,
+                                stream.as_raw(),
+                            )
+                        })
+                        .map_err(|e| format!("dsv41_gpu_trunk pinned h2d async: {e}"));
+                }
+            }
+        }
+        h2d_f32_async(ctx, dst, dst_cap_elems, src, stream)
+    }
+
+    /// Queues all D2H copies into cached pinned host staging, executes ONE `cuStreamSynchronize`,
+    /// resets the H2D bump cursor, and copies results into caller slices.
+    fn download_and_sync_pinned(
+        &self,
+        ctx: &CudaContext,
+        stream: CudaStreamHandle,
+        downloads: &mut [(CudaDevicePtr, usize, &mut [f32])],
+        host_syncs: Option<&AtomicU64>,
+    ) -> Result<(), String> {
+        let mut total_bytes = 0usize;
+        for (_, cap, dst) in downloads.iter() {
+            if dst.len() > *cap {
+                return Err(format!(
+                    "dsv41_gpu_trunk download_and_sync_pinned: dst len {} > cap {cap}",
+                    dst.len()
+                ));
+            }
+            if !dst.is_empty() {
+                total_bytes = total_bytes.saturating_add(align16(dst.len().saturating_mul(4)));
+            }
+        }
+
+        if total_bytes > 0 {
+            if let Ok(pinned_guard) = self.pinned_d2h.try_borrow() {
+                if let Some(ref pinned) = *pinned_guard {
+                    if total_bytes <= pinned.len() {
+                        ctx.make_current()
+                            .map_err(|e| format!("make_current: {e}"))?;
+                        let mut off = 0usize;
+                        let mut first_err: Option<String> = None;
+                        let mut any_queued = false;
+                        for (src, _, dst) in downloads.iter() {
+                            if dst.is_empty() {
+                                continue;
+                            }
+                            let byte_len = dst.len().saturating_mul(4);
+                            // SAFETY: Disjoint aligned slice inside `pinned` valid through `sync_stream`.
+                            let stage_ptr = unsafe { pinned.host_ptr().add(off) };
+                            match ctx.driver().check("cuMemcpyDtoHAsync_v2", unsafe {
+                                (ctx.driver().cu_memcpy_dtoh_async_v2)(
+                                    stage_ptr as *mut c_void,
+                                    src.as_raw(),
+                                    byte_len,
+                                    stream.as_raw(),
+                                )
+                            }) {
+                                Ok(()) => any_queued = true,
+                                Err(e) => {
+                                    first_err = Some(format!("dsv41_gpu_trunk pinned d2h async: {e}"));
+                                    break;
+                                }
+                            }
+                            off += align16(byte_len);
+                        }
+                        if any_queued || first_err.is_none() {
+                            let sync_res = sync_stream(ctx, stream, host_syncs);
+                            self.h2d_cursor.set(0);
+                            if let Some(e) = first_err {
+                                return Err(e);
+                            }
+                            sync_res?;
+                            let mut copy_off = 0usize;
+                            for (_, _, dst) in downloads.iter_mut() {
+                                if dst.is_empty() {
+                                    continue;
+                                }
+                                let byte_len = dst.len().saturating_mul(4);
+                                // SAFETY: `stream` has synchronized; `stage_ptr` holds `byte_len` valid `f32` bytes.
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(
+                                        pinned.host_ptr().add(copy_off),
+                                        dst.as_mut_ptr() as *mut u8,
+                                        byte_len,
+                                    );
+                                }
+                                copy_off += align16(byte_len);
+                            }
+                            return Ok(());
+                        }
+                        self.h2d_cursor.set(0);
+                        return Err(first_err
+                            .unwrap_or_else(|| "dsv41_gpu_trunk pinned d2h failed".to_string()));
+                    }
+                }
+            }
+        }
+
+        let res = download_and_sync(ctx, stream, downloads, host_syncs);
+        self.h2d_cursor.set(0);
+        res
     }
 
     #[inline]

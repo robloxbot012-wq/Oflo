@@ -1034,6 +1034,669 @@ where
     Ok(())
 }
 
+/// Minimal `Send + Sync` mutable pointer wrapper for strictly disjoint parallel output slices
+/// partitioned by [`oflo_cpu::SpinPool::parallel_for`].
+#[derive(Copy, Clone)]
+struct DisjointMutPtr(*mut f32);
+// SAFETY: Callers exclusively access strictly disjoint `[start..end)` index ranges across workers.
+unsafe impl Send for DisjointMutPtr {}
+// SAFETY: Callers exclusively access strictly disjoint `[start..end)` index ranges across workers.
+unsafe impl Sync for DisjointMutPtr {}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn dot_f32_avx512(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let n = a.len();
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    let mut i = 0usize;
+    let mut acc0 = _mm512_setzero_ps();
+    let mut acc1 = _mm512_setzero_ps();
+    let mut acc2 = _mm512_setzero_ps();
+    let mut acc3 = _mm512_setzero_ps();
+    while i + 64 <= n {
+        acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(pa.add(i)), _mm512_loadu_ps(pb.add(i)), acc0);
+        acc1 = _mm512_fmadd_ps(
+            _mm512_loadu_ps(pa.add(i + 16)),
+            _mm512_loadu_ps(pb.add(i + 16)),
+            acc1,
+        );
+        acc2 = _mm512_fmadd_ps(
+            _mm512_loadu_ps(pa.add(i + 32)),
+            _mm512_loadu_ps(pb.add(i + 32)),
+            acc2,
+        );
+        acc3 = _mm512_fmadd_ps(
+            _mm512_loadu_ps(pa.add(i + 48)),
+            _mm512_loadu_ps(pb.add(i + 48)),
+            acc3,
+        );
+        i += 64;
+    }
+    acc0 = _mm512_add_ps(_mm512_add_ps(acc0, acc1), _mm512_add_ps(acc2, acc3));
+    while i + 16 <= n {
+        acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(pa.add(i)), _mm512_loadu_ps(pb.add(i)), acc0);
+        i += 16;
+    }
+    let mut sum = _mm512_reduce_add_ps(acc0);
+    while i < n {
+        sum += *pa.add(i) * *pb.add(i);
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn dot_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let n = a.len();
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    let mut i = 0usize;
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    while i + 16 <= n {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(pa.add(i)), _mm256_loadu_ps(pb.add(i)), acc0);
+        acc1 = _mm256_fmadd_ps(
+            _mm256_loadu_ps(pa.add(i + 8)),
+            _mm256_loadu_ps(pb.add(i + 8)),
+            acc1,
+        );
+        i += 16;
+    }
+    acc0 = _mm256_add_ps(acc0, acc1);
+    while i + 8 <= n {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(pa.add(i)), _mm256_loadu_ps(pb.add(i)), acc0);
+        i += 8;
+    }
+    let lo = _mm256_castps256_ps128(acc0);
+    let hi = _mm256_extractf128_ps(acc0, 1);
+    let s128 = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehdup_ps(s128);
+    let sums = _mm_add_ps(s128, shuf);
+    let shuf2 = _mm_movehl_ps(shuf, sums);
+    let mut sum = _mm_cvtss_f32(_mm_add_ss(sums, shuf2));
+    while i < n {
+        sum += *pa.add(i) * *pb.add(i);
+        i += 1;
+    }
+    sum
+}
+
+#[inline]
+fn dot_f32_simd(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: AVX-512F support checked at runtime; `a.len() == b.len()`.
+            return unsafe { dot_f32_avx512(a, b) };
+        }
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: AVX2+FMA support checked at runtime; `a.len() == b.len()`.
+            return unsafe { dot_f32_avx2(a, b) };
+        }
+    }
+    let mut sum = 0.0_f64;
+    for d in 0..a.len() {
+        sum += (a[d] as f64) * (b[d] as f64);
+    }
+    sum as f32
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn scale_add_f32_avx512(o: &mut [f32], rf: f32, k: &[f32]) {
+    use std::arch::x86_64::*;
+    let n = o.len();
+    let po = o.as_mut_ptr();
+    let pk = k.as_ptr();
+    let vrf = _mm512_set1_ps(rf);
+    let mut i = 0usize;
+    while i + 64 <= n {
+        let o0 = _mm512_loadu_ps(po.add(i));
+        let o1 = _mm512_loadu_ps(po.add(i + 16));
+        let o2 = _mm512_loadu_ps(po.add(i + 32));
+        let o3 = _mm512_loadu_ps(po.add(i + 48));
+        _mm512_storeu_ps(po.add(i), _mm512_fmadd_ps(o0, vrf, _mm512_loadu_ps(pk.add(i))));
+        _mm512_storeu_ps(
+            po.add(i + 16),
+            _mm512_fmadd_ps(o1, vrf, _mm512_loadu_ps(pk.add(i + 16))),
+        );
+        _mm512_storeu_ps(
+            po.add(i + 32),
+            _mm512_fmadd_ps(o2, vrf, _mm512_loadu_ps(pk.add(i + 32))),
+        );
+        _mm512_storeu_ps(
+            po.add(i + 48),
+            _mm512_fmadd_ps(o3, vrf, _mm512_loadu_ps(pk.add(i + 48))),
+        );
+        i += 64;
+    }
+    while i + 16 <= n {
+        let ov = _mm512_loadu_ps(po.add(i));
+        _mm512_storeu_ps(po.add(i), _mm512_fmadd_ps(ov, vrf, _mm512_loadu_ps(pk.add(i))));
+        i += 16;
+    }
+    while i < n {
+        *po.add(i) = *po.add(i) * rf + *pk.add(i);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn scale_add_f32_avx2(o: &mut [f32], rf: f32, k: &[f32]) {
+    use std::arch::x86_64::*;
+    let n = o.len();
+    let po = o.as_mut_ptr();
+    let pk = k.as_ptr();
+    let vrf = _mm256_set1_ps(rf);
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let o0 = _mm256_loadu_ps(po.add(i));
+        let o1 = _mm256_loadu_ps(po.add(i + 8));
+        _mm256_storeu_ps(po.add(i), _mm256_fmadd_ps(o0, vrf, _mm256_loadu_ps(pk.add(i))));
+        _mm256_storeu_ps(
+            po.add(i + 8),
+            _mm256_fmadd_ps(o1, vrf, _mm256_loadu_ps(pk.add(i + 8))),
+        );
+        i += 16;
+    }
+    while i + 8 <= n {
+        let ov = _mm256_loadu_ps(po.add(i));
+        _mm256_storeu_ps(po.add(i), _mm256_fmadd_ps(ov, vrf, _mm256_loadu_ps(pk.add(i))));
+        i += 8;
+    }
+    while i < n {
+        *po.add(i) = *po.add(i) * rf + *pk.add(i);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn fma_f32_avx512(o: &mut [f32], wf: f32, k: &[f32]) {
+    use std::arch::x86_64::*;
+    let n = o.len();
+    let po = o.as_mut_ptr();
+    let pk = k.as_ptr();
+    let vwf = _mm512_set1_ps(wf);
+    let mut i = 0usize;
+    while i + 64 <= n {
+        let o0 = _mm512_loadu_ps(po.add(i));
+        let o1 = _mm512_loadu_ps(po.add(i + 16));
+        let o2 = _mm512_loadu_ps(po.add(i + 32));
+        let o3 = _mm512_loadu_ps(po.add(i + 48));
+        _mm512_storeu_ps(po.add(i), _mm512_fmadd_ps(vwf, _mm512_loadu_ps(pk.add(i)), o0));
+        _mm512_storeu_ps(
+            po.add(i + 16),
+            _mm512_fmadd_ps(vwf, _mm512_loadu_ps(pk.add(i + 16)), o1),
+        );
+        _mm512_storeu_ps(
+            po.add(i + 32),
+            _mm512_fmadd_ps(vwf, _mm512_loadu_ps(pk.add(i + 32)), o2),
+        );
+        _mm512_storeu_ps(
+            po.add(i + 48),
+            _mm512_fmadd_ps(vwf, _mm512_loadu_ps(pk.add(i + 48)), o3),
+        );
+        i += 64;
+    }
+    while i + 16 <= n {
+        let ov = _mm512_loadu_ps(po.add(i));
+        _mm512_storeu_ps(po.add(i), _mm512_fmadd_ps(vwf, _mm512_loadu_ps(pk.add(i)), ov));
+        i += 16;
+    }
+    while i < n {
+        *po.add(i) += wf * *pk.add(i);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn fma_f32_avx2(o: &mut [f32], wf: f32, k: &[f32]) {
+    use std::arch::x86_64::*;
+    let n = o.len();
+    let po = o.as_mut_ptr();
+    let pk = k.as_ptr();
+    let vwf = _mm256_set1_ps(wf);
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let o0 = _mm256_loadu_ps(po.add(i));
+        let o1 = _mm256_loadu_ps(po.add(i + 8));
+        _mm256_storeu_ps(po.add(i), _mm256_fmadd_ps(vwf, _mm256_loadu_ps(pk.add(i)), o0));
+        _mm256_storeu_ps(
+            po.add(i + 8),
+            _mm256_fmadd_ps(vwf, _mm256_loadu_ps(pk.add(i + 8)), o1),
+        );
+        i += 16;
+    }
+    while i + 8 <= n {
+        let ov = _mm256_loadu_ps(po.add(i));
+        _mm256_storeu_ps(po.add(i), _mm256_fmadd_ps(vwf, _mm256_loadu_ps(pk.add(i)), ov));
+        i += 8;
+    }
+    while i < n {
+        *po.add(i) += wf * *pk.add(i);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn scale_inplace_f32_avx512(o: &mut [f32], s: f32) {
+    use std::arch::x86_64::*;
+    let n = o.len();
+    let po = o.as_mut_ptr();
+    let vs = _mm512_set1_ps(s);
+    let mut i = 0usize;
+    while i + 16 <= n {
+        _mm512_storeu_ps(po.add(i), _mm512_mul_ps(_mm512_loadu_ps(po.add(i)), vs));
+        i += 16;
+    }
+    while i < n {
+        *po.add(i) *= s;
+        i += 1;
+    }
+}
+
+#[inline]
+fn scale_add_f32_simd(o: &mut [f32], rf: f32, k: &[f32]) {
+    debug_assert_eq!(o.len(), k.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: AVX-512F support checked at runtime; `o.len() == k.len()`.
+            unsafe { scale_add_f32_avx512(o, rf, k) };
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: AVX2+FMA support checked at runtime; `o.len() == k.len()`.
+            unsafe { scale_add_f32_avx2(o, rf, k) };
+            return;
+        }
+    }
+    for d in 0..o.len() {
+        o[d] = o[d] * rf + k[d];
+    }
+}
+
+#[inline]
+fn fma_f32_simd(o: &mut [f32], wf: f32, k: &[f32]) {
+    debug_assert_eq!(o.len(), k.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: AVX-512F support checked at runtime; `o.len() == k.len()`.
+            unsafe { fma_f32_avx512(o, wf, k) };
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: AVX2+FMA support checked at runtime; `o.len() == k.len()`.
+            unsafe { fma_f32_avx2(o, wf, k) };
+            return;
+        }
+    }
+    for d in 0..o.len() {
+        o[d] += wf * k[d];
+    }
+}
+
+#[inline]
+fn scale_inplace_f32_simd(o: &mut [f32], s: f32) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: AVX-512F support checked at runtime.
+            unsafe { scale_inplace_f32_avx512(o, s) };
+            return;
+        }
+    }
+    for v in o.iter_mut() {
+        *v *= s;
+    }
+}
+
+/// Single-pass 4-head fused-load AVX-512 dot product: loads each `k_row` ZMM vector ONCE
+/// and accumulates all 4 query heads simultaneously (4x fewer K loads, 0 `vzeroupper`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn dot4_f32_avx512(
+    q0: *const f32,
+    q1: *const f32,
+    q2: *const f32,
+    q3: *const f32,
+    k: *const f32,
+    n: usize,
+) -> [f32; 4] {
+    use std::arch::x86_64::*;
+    let mut a0 = _mm512_setzero_ps();
+    let mut a1 = _mm512_setzero_ps();
+    let mut a2 = _mm512_setzero_ps();
+    let mut a3 = _mm512_setzero_ps();
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let kv = _mm512_loadu_ps(k.add(i));
+        a0 = _mm512_fmadd_ps(_mm512_loadu_ps(q0.add(i)), kv, a0);
+        a1 = _mm512_fmadd_ps(_mm512_loadu_ps(q1.add(i)), kv, a1);
+        a2 = _mm512_fmadd_ps(_mm512_loadu_ps(q2.add(i)), kv, a2);
+        a3 = _mm512_fmadd_ps(_mm512_loadu_ps(q3.add(i)), kv, a3);
+        i += 16;
+    }
+    let mut s0 = _mm512_reduce_add_ps(a0);
+    let mut s1 = _mm512_reduce_add_ps(a1);
+    let mut s2 = _mm512_reduce_add_ps(a2);
+    let mut s3 = _mm512_reduce_add_ps(a3);
+    while i < n {
+        let kv = *k.add(i);
+        s0 += *q0.add(i) * kv;
+        s1 += *q1.add(i) * kv;
+        s2 += *q2.add(i) * kv;
+        s3 += *q3.add(i) * kv;
+        i += 1;
+    }
+    [s0, s1, s2, s3]
+}
+
+/// Branchless 4-head fused-load AVX-512 online-softmax accumulation:
+/// `o_j[d] = alpha[j] * o_j[d] + beta[j] * k[d]` for `j in 0..4`, loading each `k` vector ONCE.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn update4_f32_avx512(
+    o0: *mut f32,
+    o1: *mut f32,
+    o2: *mut f32,
+    o3: *mut f32,
+    k: *const f32,
+    alpha: [f32; 4],
+    beta: [f32; 4],
+    n: usize,
+) {
+    use std::arch::x86_64::*;
+    let va0 = _mm512_set1_ps(alpha[0]);
+    let va1 = _mm512_set1_ps(alpha[1]);
+    let va2 = _mm512_set1_ps(alpha[2]);
+    let va3 = _mm512_set1_ps(alpha[3]);
+    let vb0 = _mm512_set1_ps(beta[0]);
+    let vb1 = _mm512_set1_ps(beta[1]);
+    let vb2 = _mm512_set1_ps(beta[2]);
+    let vb3 = _mm512_set1_ps(beta[3]);
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let kv = _mm512_loadu_ps(k.add(i));
+        let v0 = _mm512_fmadd_ps(va0, _mm512_loadu_ps(o0.add(i)), _mm512_mul_ps(vb0, kv));
+        let v1 = _mm512_fmadd_ps(va1, _mm512_loadu_ps(o1.add(i)), _mm512_mul_ps(vb1, kv));
+        let v2 = _mm512_fmadd_ps(va2, _mm512_loadu_ps(o2.add(i)), _mm512_mul_ps(vb2, kv));
+        let v3 = _mm512_fmadd_ps(va3, _mm512_loadu_ps(o3.add(i)), _mm512_mul_ps(vb3, kv));
+        _mm512_storeu_ps(o0.add(i), v0);
+        _mm512_storeu_ps(o1.add(i), v1);
+        _mm512_storeu_ps(o2.add(i), v2);
+        _mm512_storeu_ps(o3.add(i), v3);
+        i += 16;
+    }
+    while i < n {
+        let kv = *k.add(i);
+        *o0.add(i) = alpha[0] * *o0.add(i) + beta[0] * kv;
+        *o1.add(i) = alpha[1] * *o1.add(i) + beta[1] * kv;
+        *o2.add(i) = alpha[2] * *o2.add(i) + beta[2] * kv;
+        *o3.add(i) = alpha[3] * *o3.add(i) + beta[3] * kv;
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn attend_row_4_avx512(
+    q0: *const f32,
+    q1: *const f32,
+    q2: *const f32,
+    q3: *const f32,
+    o0: *mut f32,
+    o1: *mut f32,
+    o2: *mut f32,
+    o3: *mut f32,
+    k_ptr: *const f32,
+    head_dim: usize,
+    kq_scale: f64,
+    rmax: &mut [f64; 4],
+    rsum: &mut [f64; 4],
+) {
+    let dots = dot4_f32_avx512(q0, q1, q2, q3, k_ptr, head_dim);
+    let mut alpha = [1.0_f32; 4];
+    let mut beta = [0.0_f32; 4];
+    for lane in 0..4 {
+        let logit = (dots[lane] as f64) * kq_scale;
+        if logit > rmax[lane] {
+            let rescale = (rmax[lane] - logit).exp();
+            rsum[lane] = rsum[lane] * rescale + 1.0;
+            alpha[lane] = rescale as f32;
+            beta[lane] = 1.0;
+            rmax[lane] = logit;
+        } else {
+            let w = (logit - rmax[lane]).exp();
+            rsum[lane] += w;
+            beta[lane] = w as f32;
+        }
+    }
+    update4_f32_avx512(o0, o1, o2, o3, k_ptr, alpha, beta, head_dim);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn attend_row_1_avx512(
+    q_h: &[f32],
+    o_h: &mut [f32],
+    k_row: &[f32],
+    kq_scale: f64,
+    running_max: &mut f64,
+    running_sum: &mut f64,
+) {
+    let dot = dot_f32_avx512(q_h, k_row) as f64;
+    let logit = dot * kq_scale;
+    if logit > *running_max {
+        let rescale = (*running_max - logit).exp();
+        *running_sum = *running_sum * rescale + 1.0;
+        scale_add_f32_avx512(o_h, rescale as f32, k_row);
+        *running_max = logit;
+    } else {
+        let w = (logit - *running_max).exp();
+        *running_sum += w;
+        fma_f32_avx512(o_h, w as f32, k_row);
+    }
+}
+
+/// Whole-loop hoisted `#[target_feature(enable = "avx512f")]` MQA worker: zero closures,
+/// zero per-row feature checks, zero `vzeroupper` transitions, full inlined 4-head fused-load AVX-512 FMA.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn run_mqa_head_range_avx512(
+    q: &[f32],
+    raw_k: &[f32],
+    raw_start: usize,
+    raw_end: usize,
+    comp_k: Option<&[f32]>,
+    selected_comp: &[usize],
+    attn_sinks: &[f32],
+    head_dim: usize,
+    kq_scale: f64,
+    h_start: usize,
+    h_end: usize,
+    out_ptr: DisjointMutPtr,
+) {
+    let mut h = h_start;
+    while h + 4 <= h_end {
+        let q0 = q.as_ptr().add(h * head_dim);
+        let q1 = q.as_ptr().add((h + 1) * head_dim);
+        let q2 = q.as_ptr().add((h + 2) * head_dim);
+        let q3 = q.as_ptr().add((h + 3) * head_dim);
+        let o0 = out_ptr.0.add(h * head_dim);
+        let o1 = out_ptr.0.add((h + 1) * head_dim);
+        let o2 = out_ptr.0.add((h + 2) * head_dim);
+        let o3 = out_ptr.0.add((h + 3) * head_dim);
+        std::ptr::write_bytes(o0, 0, head_dim);
+        std::ptr::write_bytes(o1, 0, head_dim);
+        std::ptr::write_bytes(o2, 0, head_dim);
+        std::ptr::write_bytes(o3, 0, head_dim);
+
+        let mut rmax = [
+            attn_sinks[h] as f64,
+            attn_sinks[h + 1] as f64,
+            attn_sinks[h + 2] as f64,
+            attn_sinks[h + 3] as f64,
+        ];
+        let mut rsum = [1.0_f64; 4];
+
+        for p in raw_start..raw_end {
+            attend_row_4_avx512(
+                q0,
+                q1,
+                q2,
+                q3,
+                o0,
+                o1,
+                o2,
+                o3,
+                raw_k.as_ptr().add(p * head_dim),
+                head_dim,
+                kq_scale,
+                &mut rmax,
+                &mut rsum,
+            );
+        }
+        if let Some(ck) = comp_k {
+            for &cidx in selected_comp {
+                attend_row_4_avx512(
+                    q0,
+                    q1,
+                    q2,
+                    q3,
+                    o0,
+                    o1,
+                    o2,
+                    o3,
+                    ck.as_ptr().add(cidx * head_dim),
+                    head_dim,
+                    kq_scale,
+                    &mut rmax,
+                    &mut rsum,
+                );
+            }
+        }
+
+        scale_inplace_f32_avx512(std::slice::from_raw_parts_mut(o0, head_dim), (1.0_f64 / rsum[0]) as f32);
+        scale_inplace_f32_avx512(std::slice::from_raw_parts_mut(o1, head_dim), (1.0_f64 / rsum[1]) as f32);
+        scale_inplace_f32_avx512(std::slice::from_raw_parts_mut(o2, head_dim), (1.0_f64 / rsum[2]) as f32);
+        scale_inplace_f32_avx512(std::slice::from_raw_parts_mut(o3, head_dim), (1.0_f64 / rsum[3]) as f32);
+        h += 4;
+    }
+
+    while h < h_end {
+        let q_h = &q[h * head_dim..(h + 1) * head_dim];
+        let o_h = std::slice::from_raw_parts_mut(out_ptr.0.add(h * head_dim), head_dim);
+        o_h.fill(0.0);
+        let mut running_max = attn_sinks[h] as f64;
+        let mut running_sum = 1.0_f64;
+
+        for p in raw_start..raw_end {
+            attend_row_1_avx512(
+                q_h,
+                o_h,
+                &raw_k[p * head_dim..(p + 1) * head_dim],
+                kq_scale,
+                &mut running_max,
+                &mut running_sum,
+            );
+        }
+        if let Some(ck) = comp_k {
+            for &cidx in selected_comp {
+                attend_row_1_avx512(
+                    q_h,
+                    o_h,
+                    &ck[cidx * head_dim..(cidx + 1) * head_dim],
+                    kq_scale,
+                    &mut running_max,
+                    &mut running_sum,
+                );
+            }
+        }
+        scale_inplace_f32_avx512(o_h, (1.0_f64 / running_sum) as f32);
+        h += 1;
+    }
+}
+
+/// Whole-loop hoisted `#[target_feature(enable = "avx512f")]` Lightning Indexer worker.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn run_indexer_range_avx512(
+    iq: &[f32],
+    iw_scaled: &[f64],
+    comp_ik: &[f32],
+    idx_dim: usize,
+    start: usize,
+    end: usize,
+    scores_ptr: DisjointMutPtr,
+) {
+    let n_idx_head = iw_scaled.len();
+    for j in start..end {
+        let ik_ptr = comp_ik.as_ptr().add(j * idx_dim);
+        let mut s = 0.0_f64;
+        let mut ih = 0usize;
+        while ih + 4 <= n_idx_head {
+            let dots = dot4_f32_avx512(
+                iq.as_ptr().add(ih * idx_dim),
+                iq.as_ptr().add((ih + 1) * idx_dim),
+                iq.as_ptr().add((ih + 2) * idx_dim),
+                iq.as_ptr().add((ih + 3) * idx_dim),
+                ik_ptr,
+                idx_dim,
+            );
+            for lane in 0..4 {
+                let d = dots[lane] as f64;
+                if d > 0.0 {
+                    s += d * iw_scaled[ih + lane];
+                }
+            }
+            ih += 4;
+        }
+        let ik_j = &comp_ik[j * idx_dim..(j + 1) * idx_dim];
+        while ih < n_idx_head {
+            let iq_h = &iq[ih * idx_dim..(ih + 1) * idx_dim];
+            let dot = dot_f32_avx512(iq_h, ik_j) as f64;
+            if dot > 0.0 {
+                s += dot * iw_scaled[ih];
+            }
+            ih += 1;
+        }
+        *scores_ptr.0.add(j) = s as f32;
+    }
+}
+
 /// DeepSeek-V4.1 ReLU Lightning Indexer + optional candidate-block pruning + deterministic
 /// ascending top-k selection (`deepseek41.cpp:696-830`).
 #[allow(clippy::too_many_arguments)]
@@ -1056,6 +1719,50 @@ pub fn dsv41_lightning_indexer_select_f32(
     cand_blocks_out: &mut Vec<usize>,
     topk_out: &mut Vec<usize>,
 ) {
+    dsv41_lightning_indexer_select_parallel_f32(
+        iq,
+        iw_raw,
+        comp_ik,
+        n_comp,
+        n_visible_comp,
+        n_idx_head,
+        idx_dim,
+        top_k,
+        pick_cand_blocks,
+        cand_block_size,
+        cand_topk_blocks,
+        allowed_cand_blocks,
+        scores_buf,
+        ranked_buf,
+        cand_scores_buf,
+        cand_blocks_out,
+        topk_out,
+        None,
+    );
+}
+
+/// SIMD-vectorized + optional [`oflo_cpu::SpinPool`]-parallel DeepSeek-V4.1 ReLU Lightning Indexer.
+#[allow(clippy::too_many_arguments)]
+pub fn dsv41_lightning_indexer_select_parallel_f32(
+    iq: &[f32],
+    iw_raw: &[f32],
+    comp_ik: &[f32],
+    n_comp: usize,
+    n_visible_comp: usize,
+    n_idx_head: usize,
+    idx_dim: usize,
+    top_k: usize,
+    pick_cand_blocks: bool,
+    cand_block_size: usize,
+    cand_topk_blocks: usize,
+    allowed_cand_blocks: Option<&[usize]>,
+    scores_buf: &mut [f32],
+    ranked_buf: &mut Vec<(f32, usize)>,
+    cand_scores_buf: &mut Vec<(f32, usize)>,
+    cand_blocks_out: &mut Vec<usize>,
+    topk_out: &mut Vec<usize>,
+    pool: Option<&oflo_cpu::SpinPool>,
+) {
     let n_vis = n_visible_comp.min(n_comp);
     topk_out.clear();
     if n_vis == 0 || top_k == 0 {
@@ -1066,20 +1773,58 @@ pub fn dsv41_lightning_indexer_select_f32(
     }
 
     let w_scale = 1.0_f64 / ((idx_dim * n_idx_head).max(1) as f64).sqrt();
-    for j in 0..n_vis {
-        let ik_j = &comp_ik[j * idx_dim..(j + 1) * idx_dim];
-        let mut s = 0.0_f64;
-        for ih in 0..n_idx_head {
-            let iq_h = &iq[ih * idx_dim..(ih + 1) * idx_dim];
-            let mut dot = 0.0_f64;
-            for d in 0..idx_dim {
-                dot += (iq_h[d] as f64) * (ik_j[d] as f64);
+    let mut iw_stack = [0.0_f64; 64];
+    let iw_heap: Vec<f64>;
+    let iw_scaled: &[f64] = if n_idx_head <= iw_stack.len() {
+        for (ih, slot) in iw_stack[..n_idx_head].iter_mut().enumerate() {
+            *slot = (iw_raw[ih] as f64) * w_scale;
+        }
+        &iw_stack[..n_idx_head]
+    } else {
+        iw_heap = (0..n_idx_head)
+            .map(|ih| (iw_raw[ih] as f64) * w_scale)
+            .collect();
+        &iw_heap
+    };
+
+    #[cfg(target_arch = "x86_64")]
+    let use_avx512 = std::arch::is_x86_feature_detected!("avx512f");
+
+    let score_range = |start: usize, end: usize, scores_ptr: DisjointMutPtr| {
+        #[cfg(target_arch = "x86_64")]
+        if use_avx512 {
+            // SAFETY: AVX-512F support checked once before loop; workers own disjoint `[start..end)`.
+            unsafe {
+                run_indexer_range_avx512(iq, iw_scaled, comp_ik, idx_dim, start, end, scores_ptr);
             }
-            if dot > 0.0 {
-                s += dot * (iw_raw[ih] as f64) * w_scale;
+            return;
+        }
+        for j in start..end {
+            let ik_j = &comp_ik[j * idx_dim..(j + 1) * idx_dim];
+            let mut s = 0.0_f64;
+            for (ih, &w_sc) in iw_scaled.iter().enumerate() {
+                let iq_h = &iq[ih * idx_dim..(ih + 1) * idx_dim];
+                let dot = dot_f32_simd(iq_h, ik_j) as f64;
+                if dot > 0.0 {
+                    s += dot * w_sc;
+                }
+            }
+            // SAFETY: Each worker owns strictly disjoint `[start..end)` within `scores_buf[..n_vis]`.
+            unsafe {
+                *scores_ptr.0.add(j) = s as f32;
             }
         }
-        scores_buf[j] = s as f32;
+    };
+
+    let scores_ptr = DisjointMutPtr(scores_buf.as_mut_ptr());
+    if let Some(sp) = pool {
+        if n_vis >= 32 {
+            sp.parallel_for(n_vis, |start, end| score_range(start, end, scores_ptr));
+        } else {
+            score_range(0, n_vis, scores_ptr);
+        }
+    } else {
+        score_range(0, n_vis, scores_ptr);
     }
 
     if pick_cand_blocks && cand_block_size > 0 && cand_topk_blocks > 0 {
@@ -1162,6 +1907,39 @@ pub fn dsv41_mqa_sinks_and_derope_f32(
     derope_spec: &RopeSpec,
     out_ctx: &mut [f32],   // [n_head * head_dim]
 ) {
+    dsv41_mqa_sinks_and_derope_parallel_f32(
+        q,
+        raw_k,
+        pos,
+        swa_window,
+        comp_k,
+        selected_comp,
+        attn_sinks,
+        n_head,
+        head_dim,
+        derope_spec,
+        out_ctx,
+        None,
+    );
+}
+
+/// AVX-512/AVX2-vectorized + 4-head L1-tiled + optional [`oflo_cpu::SpinPool`]-parallel
+/// DeepSeek-V4.1 K==V Multi-Query Attention + inverse RoPE.
+#[allow(clippy::too_many_arguments)]
+pub fn dsv41_mqa_sinks_and_derope_parallel_f32(
+    q: &[f32],
+    raw_k: &[f32],
+    pos: usize,
+    swa_window: usize,
+    comp_k: Option<&[f32]>,
+    selected_comp: &[usize],
+    attn_sinks: &[f32],
+    n_head: usize,
+    head_dim: usize,
+    derope_spec: &RopeSpec,
+    out_ctx: &mut [f32],
+    pool: Option<&oflo_cpu::SpinPool>,
+) {
     debug_assert_eq!(q.len(), n_head * head_dim);
     debug_assert_eq!(out_ctx.len(), n_head * head_dim);
     debug_assert_eq!(attn_sinks.len(), n_head);
@@ -1173,53 +1951,153 @@ pub fn dsv41_mqa_sinks_and_derope_f32(
         0
     };
     let raw_end = pos + 1;
+    let total_rows = (raw_end - raw_start) + if comp_k.is_some() { selected_comp.len() } else { 0 };
 
-    for h in 0..n_head {
-        let q_h = &q[h * head_dim..(h + 1) * head_dim];
-        let o_h = &mut out_ctx[h * head_dim..(h + 1) * head_dim];
-        o_h.fill(0.0);
+    #[cfg(target_arch = "x86_64")]
+    let use_avx512 = std::arch::is_x86_feature_detected!("avx512f");
 
-        // Online softmax initialized with the attention sink logit (value = 0)
-        let mut running_max = attn_sinks[h] as f64;
-        let mut running_sum = 1.0_f64;
-
-        let mut attend_row = |k_row: &[f32]| {
-            let mut dot = 0.0_f64;
-            for d in 0..head_dim {
-                dot += (q_h[d] as f64) * (k_row[d] as f64);
+    let run_head_range = |h_start: usize, h_end: usize, out_ptr: DisjointMutPtr| {
+        #[cfg(target_arch = "x86_64")]
+        if use_avx512 {
+            // SAFETY: AVX-512F support checked once before loop; workers own disjoint `[h_start..h_end)`.
+            unsafe {
+                run_mqa_head_range_avx512(
+                    q,
+                    raw_k,
+                    raw_start,
+                    raw_end,
+                    comp_k,
+                    selected_comp,
+                    attn_sinks,
+                    head_dim,
+                    kq_scale,
+                    h_start,
+                    h_end,
+                    out_ptr,
+                );
             }
-            let logit = dot * kq_scale;
-            if logit > running_max {
-                let rescale = (running_max - logit).exp();
-                running_sum = running_sum * rescale + 1.0;
-                let rf = rescale as f32;
-                for d in 0..head_dim {
-                    o_h[d] = o_h[d] * rf + k_row[d];
+            return;
+        }
+        let mut h = h_start;
+        // 4-head L1-reusing tile: loads each K==V row (2 KiB for hd=512) once for 4 heads.
+        while h + 4 <= h_end {
+            let q0 = &q[h * head_dim..(h + 1) * head_dim];
+            let q1 = &q[(h + 1) * head_dim..(h + 2) * head_dim];
+            let q2 = &q[(h + 2) * head_dim..(h + 3) * head_dim];
+            let q3 = &q[(h + 3) * head_dim..(h + 4) * head_dim];
+
+            // SAFETY: `[h..h+4)` lies inside this worker's exclusive `[h_start..h_end)` range.
+            let (o0, o1, o2, o3) = unsafe {
+                (
+                    std::slice::from_raw_parts_mut(out_ptr.0.add(h * head_dim), head_dim),
+                    std::slice::from_raw_parts_mut(out_ptr.0.add((h + 1) * head_dim), head_dim),
+                    std::slice::from_raw_parts_mut(out_ptr.0.add((h + 2) * head_dim), head_dim),
+                    std::slice::from_raw_parts_mut(out_ptr.0.add((h + 3) * head_dim), head_dim),
+                )
+            };
+            o0.fill(0.0);
+            o1.fill(0.0);
+            o2.fill(0.0);
+            o3.fill(0.0);
+
+            let mut rmax = [
+                attn_sinks[h] as f64,
+                attn_sinks[h + 1] as f64,
+                attn_sinks[h + 2] as f64,
+                attn_sinks[h + 3] as f64,
+            ];
+            let mut rsum = [1.0_f64; 4];
+
+            let mut attend_row_4 = |k_row: &[f32]| {
+                let dots = [
+                    dot_f32_simd(q0, k_row) as f64,
+                    dot_f32_simd(q1, k_row) as f64,
+                    dot_f32_simd(q2, k_row) as f64,
+                    dot_f32_simd(q3, k_row) as f64,
+                ];
+                let outs = [&mut *o0, &mut *o1, &mut *o2, &mut *o3];
+                for lane in 0..4 {
+                    let logit = dots[lane] * kq_scale;
+                    if logit > rmax[lane] {
+                        let rescale = (rmax[lane] - logit).exp();
+                        rsum[lane] = rsum[lane] * rescale + 1.0;
+                        scale_add_f32_simd(outs[lane], rescale as f32, k_row);
+                        rmax[lane] = logit;
+                    } else {
+                        let w = (logit - rmax[lane]).exp();
+                        rsum[lane] += w;
+                        fma_f32_simd(outs[lane], w as f32, k_row);
+                    }
                 }
-                running_max = logit;
-            } else {
-                let w = (logit - running_max).exp();
-                running_sum += w;
-                let wf = w as f32;
-                for d in 0..head_dim {
-                    o_h[d] += wf * k_row[d];
+            };
+
+            for p in raw_start..raw_end {
+                attend_row_4(&raw_k[p * head_dim..(p + 1) * head_dim]);
+            }
+            if let Some(ck) = comp_k {
+                for &cidx in selected_comp {
+                    attend_row_4(&ck[cidx * head_dim..(cidx + 1) * head_dim]);
                 }
             }
-        };
 
-        for p in raw_start..raw_end {
-            attend_row(&raw_k[p * head_dim..(p + 1) * head_dim]);
+            scale_inplace_f32_simd(o0, (1.0_f64 / rsum[0]) as f32);
+            scale_inplace_f32_simd(o1, (1.0_f64 / rsum[1]) as f32);
+            scale_inplace_f32_simd(o2, (1.0_f64 / rsum[2]) as f32);
+            scale_inplace_f32_simd(o3, (1.0_f64 / rsum[3]) as f32);
+            h += 4;
         }
-        if let Some(ck) = comp_k {
-            for &cidx in selected_comp {
-                attend_row(&ck[cidx * head_dim..(cidx + 1) * head_dim]);
+
+        while h < h_end {
+            let q_h = &q[h * head_dim..(h + 1) * head_dim];
+            // SAFETY: `h` lies inside this worker's exclusive `[h_start..h_end)` range.
+            let o_h = unsafe {
+                std::slice::from_raw_parts_mut(out_ptr.0.add(h * head_dim), head_dim)
+            };
+            o_h.fill(0.0);
+
+            let mut running_max = attn_sinks[h] as f64;
+            let mut running_sum = 1.0_f64;
+
+            let mut attend_row = |k_row: &[f32]| {
+                let dot = dot_f32_simd(q_h, k_row) as f64;
+                let logit = dot * kq_scale;
+                if logit > running_max {
+                    let rescale = (running_max - logit).exp();
+                    running_sum = running_sum * rescale + 1.0;
+                    scale_add_f32_simd(o_h, rescale as f32, k_row);
+                    running_max = logit;
+                } else {
+                    let w = (logit - running_max).exp();
+                    running_sum += w;
+                    fma_f32_simd(o_h, w as f32, k_row);
+                }
+            };
+
+            for p in raw_start..raw_end {
+                attend_row(&raw_k[p * head_dim..(p + 1) * head_dim]);
             }
-        }
+            if let Some(ck) = comp_k {
+                for &cidx in selected_comp {
+                    attend_row(&ck[cidx * head_dim..(cidx + 1) * head_dim]);
+                }
+            }
 
-        let inv_sum = (1.0_f64 / running_sum) as f32;
-        for v in o_h.iter_mut() {
-            *v *= inv_sum;
+            scale_inplace_f32_simd(o_h, (1.0_f64 / running_sum) as f32);
+            h += 1;
         }
+    };
+
+    let out_ptr = DisjointMutPtr(out_ctx.as_mut_ptr());
+    if let Some(sp) = pool {
+        if n_head >= 4 && total_rows >= 4 {
+            sp.parallel_for(n_head, |h_start, h_end| {
+                run_head_range(h_start, h_end, out_ptr)
+            });
+        } else {
+            run_head_range(0, n_head, out_ptr);
+        }
+    } else {
+        run_head_range(0, n_head, out_ptr);
     }
 
     // Exact inverse RoPE (`ggml_rope_ext_back`, offset = head_dim - rope_dim)
@@ -1426,5 +2304,192 @@ mod tests {
         assert_eq!(cache.raw_len, 0);
         assert_eq!(cache.comp_len, 0);
         assert_eq!(cache.pending_count, 0);
+    }
+
+    #[test]
+    fn dsv41_mqa_and_indexer_simd_parallel_match_scalar_reference() {
+        let n_head = 64usize;
+        let head_dim = 512usize;
+        let swa_window = 128usize;
+        let pos = 127usize;
+        let n_comp = 128usize;
+        let sel: Vec<usize> = (0..64).map(|i| i * 2).collect();
+
+        let q: Vec<f32> = (0..n_head * head_dim)
+            .map(|i| ((i as f32) * 0.017).sin() * 0.5)
+            .collect();
+        let raw_k: Vec<f32> = (0..(pos + 1) * head_dim)
+            .map(|i| ((i as f32) * 0.013 + 0.3).cos() * 0.5)
+            .collect();
+        let comp_k: Vec<f32> = (0..n_comp * head_dim)
+            .map(|i| ((i as f32) * 0.011 - 0.7).sin() * 0.5)
+            .collect();
+        let sinks: Vec<f32> = (0..n_head).map(|h| -1.5 + (h as f32) * 0.05).collect();
+        let derope = RopeSpec::normal_offset(64, 448, 10_000.0, true);
+
+        // Reference scalar f64 implementation (timed for before/after verification)
+        let t_scalar_mqa = std::time::Instant::now();
+        let kq_scale = 1.0_f64 / (head_dim as f64).sqrt();
+        let mut ref_out = vec![0.0_f32; n_head * head_dim];
+        for h in 0..n_head {
+            let q_h = &q[h * head_dim..(h + 1) * head_dim];
+            let o_h = &mut ref_out[h * head_dim..(h + 1) * head_dim];
+            let mut rmax = sinks[h] as f64;
+            let mut rsum = 1.0_f64;
+            let mut attend = |k_row: &[f32]| {
+                let mut dot = 0.0_f64;
+                for d in 0..head_dim {
+                    dot += (q_h[d] as f64) * (k_row[d] as f64);
+                }
+                let logit = dot * kq_scale;
+                if logit > rmax {
+                    let rescale = (rmax - logit).exp();
+                    rsum = rsum * rescale + 1.0;
+                    let rf = rescale as f32;
+                    for d in 0..head_dim {
+                        o_h[d] = o_h[d] * rf + k_row[d];
+                    }
+                    rmax = logit;
+                } else {
+                    let w = (logit - rmax).exp();
+                    rsum += w;
+                    let wf = w as f32;
+                    for d in 0..head_dim {
+                        o_h[d] += wf * k_row[d];
+                    }
+                }
+            };
+            for p in 0..=pos {
+                attend(&raw_k[p * head_dim..(p + 1) * head_dim]);
+            }
+            for &cidx in &sel {
+                attend(&comp_k[cidx * head_dim..(cidx + 1) * head_dim]);
+            }
+            let inv = (1.0_f64 / rsum) as f32;
+            for v in o_h.iter_mut() {
+                *v *= inv;
+            }
+        }
+        apply_rope_f32(&mut ref_out, n_head, head_dim, pos, &derope);
+        let scalar_mqa_us = t_scalar_mqa.elapsed().as_secs_f64() * 1e6;
+
+        let pool = oflo_cpu::SpinPool::global();
+        let mut par_out = vec![0.0_f32; n_head * head_dim];
+        // Warmup spin pool once, then time optimized SIMD+SpinPool MQA
+        dsv41_mqa_sinks_and_derope_parallel_f32(
+            &q,
+            &raw_k,
+            pos,
+            swa_window,
+            Some(&comp_k),
+            &sel,
+            &sinks,
+            n_head,
+            head_dim,
+            &derope,
+            &mut par_out,
+            Some(pool),
+        );
+        let t_par_mqa = std::time::Instant::now();
+        for _ in 0..40 {
+            dsv41_mqa_sinks_and_derope_parallel_f32(
+                &q,
+                &raw_k,
+                pos,
+                swa_window,
+                Some(&comp_k),
+                &sel,
+                &sinks,
+                n_head,
+                head_dim,
+                &derope,
+                &mut par_out,
+                Some(pool),
+            );
+        }
+        let par_mqa_40l_ms = t_par_mqa.elapsed().as_secs_f64() * 1e3;
+        eprintln!(
+            "[bench dsv41 MQA 64hx512dx192rows] scalar 40L est={:.2} ms | AVX512+SpinPool 40L={:.2} ms ({:.1}x faster)",
+            (scalar_mqa_us * 40.0) / 1000.0,
+            par_mqa_40l_ms,
+            ((scalar_mqa_us * 40.0) / 1000.0) / par_mqa_40l_ms.max(0.001)
+        );
+
+        let max_mqa_diff = ref_out
+            .iter()
+            .zip(par_out.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_mqa_diff < 1e-5,
+            "SIMD+SpinPool MQA diverged from scalar f64 reference: max_diff={max_mqa_diff}"
+        );
+
+        // Verify Lightning Indexer parity (32 heads x 128 dims x 256 comp rows)
+        let n_idx_head = 32usize;
+        let idx_dim = 128usize;
+        let n_vis = 256usize;
+        let iq: Vec<f32> = (0..n_idx_head * idx_dim)
+            .map(|i| ((i as f32) * 0.023).sin())
+            .collect();
+        let iw: Vec<f32> = (0..n_idx_head).map(|i| 0.5 + (i as f32) * 0.04).collect();
+        let comp_ik: Vec<f32> = (0..n_vis * idx_dim)
+            .map(|i| ((i as f32) * 0.019 + 0.1).cos())
+            .collect();
+
+        let mut s_serial = vec![0.0_f32; n_vis];
+        let mut s_par = vec![0.0_f32; n_vis];
+        let (mut r1, mut r2) = (Vec::new(), Vec::new());
+        let (mut c1, mut c2) = (Vec::new(), Vec::new());
+        let (mut cb1, mut cb2) = (Vec::new(), Vec::new());
+        let (mut tk1, mut tk2) = (Vec::new(), Vec::new());
+
+        dsv41_lightning_indexer_select_f32(
+            &iq,
+            &iw,
+            &comp_ik,
+            n_vis,
+            n_vis,
+            n_idx_head,
+            idx_dim,
+            64,
+            true,
+            32,
+            4,
+            None,
+            &mut s_serial,
+            &mut r1,
+            &mut c1,
+            &mut cb1,
+            &mut tk1,
+        );
+        dsv41_lightning_indexer_select_parallel_f32(
+            &iq,
+            &iw,
+            &comp_ik,
+            n_vis,
+            n_vis,
+            n_idx_head,
+            idx_dim,
+            64,
+            true,
+            32,
+            4,
+            None,
+            &mut s_par,
+            &mut r2,
+            &mut c2,
+            &mut cb2,
+            &mut tk2,
+            Some(pool),
+        );
+        let max_idx_diff = s_serial
+            .iter()
+            .zip(s_par.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_idx_diff < 1e-5, "indexer score diff={max_idx_diff}");
+        assert_eq!(tk1, tk2, "indexer top-k mismatch");
+        assert_eq!(cb1, cb2, "indexer candidate blocks mismatch");
     }
 }
