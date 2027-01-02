@@ -813,9 +813,20 @@ impl InferenceOrchestratorHandle {
 
 /// Cooldown before retrying an identical topology fingerprint after a failed `llama-server` reload,
 /// preventing infinite crash/disconnect loops while allowing instant retry on explicit config/model change.
-const FAILED_RELOAD_COOLDOWN: Duration = Duration::from_secs(30);
-/// Cooldown after an RPC pool launch fails before retrying RPC again (Solo Strata runs uninterrupted in between).
-const RPC_DEMOTE_COOLDOWN: Duration = Duration::from_secs(90);
+const FAILED_RELOAD_COOLDOWN: Duration = Duration::from_secs(45);
+/// Base cooldown after an RPC pool launch fails before retrying RPC again; escalates exponentially
+/// (120s -> 300s -> 600s -> 1800s cap) so flaky RPC peers NEVER cause a start/restart thrash loop.
+const RPC_DEMOTE_COOLDOWN: Duration = Duration::from_secs(120);
+
+#[inline]
+fn rpc_demote_backoff(consecutive_failures: u32) -> Duration {
+    match consecutive_failures {
+        0 | 1 => RPC_DEMOTE_COOLDOWN,
+        2 => Duration::from_secs(300),
+        3 => Duration::from_secs(600),
+        _ => Duration::from_secs(1800),
+    }
+}
 
 /// Core single-writer actor driving `OrchestratorState`.
 pub struct InferenceOrchestratorActor {
@@ -831,6 +842,7 @@ pub struct InferenceOrchestratorActor {
     last_failed_fingerprint: Option<String>,
     last_failed_at: Option<Instant>,
     rpc_demoted_until: Option<Instant>,
+    consecutive_rpc_failures: u32,
     consecutive_health_failures: u32,
 }
 
@@ -865,6 +877,7 @@ impl InferenceOrchestratorActor {
             last_failed_fingerprint: None,
             last_failed_at: None,
             rpc_demoted_until: None,
+            consecutive_rpc_failures: 0,
             consecutive_health_failures: 0,
         };
         let join = tokio::spawn(async move {
@@ -1067,6 +1080,7 @@ impl InferenceOrchestratorActor {
             self.last_failed_fingerprint = None;
             self.last_failed_at = None;
             self.rpc_demoted_until = None;
+            self.consecutive_rpc_failures = 0;
         }
         self.force_pipeline_pool = input.options.force_pipeline_pool;
 
@@ -1140,13 +1154,13 @@ impl InferenceOrchestratorActor {
             }
         }
 
-        // Ensure jstack-router (:11434) is always alive when the engine is healthy (fixes OTA update dead-router bug).
-        if engine_healthy
-            && self
-                .hooks
-                .verify_router_healthy(input.router_base_url.clone())
-                .await
-                .is_err()
+        // Ensure jstack-router (:11434) is ALWAYS alive on startup/reconcile (even before
+        // oflo-engine finishes loading) so clients never receive "Remote inference router offline".
+        if self
+            .hooks
+            .verify_router_healthy(input.router_base_url.clone())
+            .await
+            .is_err()
         {
             let _ = self
                 .hooks
@@ -1156,19 +1170,24 @@ impl InferenceOrchestratorActor {
                     input.router_base_url.clone(),
                 )
                 .await;
-            let _ = self
-                .hooks
-                .push_router_backends(input.router_base_url.clone(), plan.router_payload.clone())
-                .await;
-            let _ = self
-                .hooks
-                .push_router_bridge_config(
-                    input.router_base_url.clone(),
-                    plan.draft_assignment.clone(),
-                    input.cluster_epoch,
-                    input.auth_token.clone(),
-                )
-                .await;
+            if engine_healthy {
+                let _ = self
+                    .hooks
+                    .push_router_backends(
+                        input.router_base_url.clone(),
+                        plan.router_payload.clone(),
+                    )
+                    .await;
+                let _ = self
+                    .hooks
+                    .push_router_bridge_config(
+                        input.router_base_url.clone(),
+                        plan.draft_assignment.clone(),
+                        input.cluster_epoch,
+                        input.auth_token.clone(),
+                    )
+                    .await;
+            }
         }
 
         // Idempotency check: identical topology fingerprint never triggers redundant reloads
@@ -1594,7 +1613,9 @@ impl InferenceOrchestratorActor {
                     effective_ready_timeout.as_secs()
                 );
                 self.hooks.clear_inference_work_units();
-                self.rpc_demoted_until = Some(Instant::now() + RPC_DEMOTE_COOLDOWN);
+                self.consecutive_rpc_failures = self.consecutive_rpc_failures.saturating_add(1);
+                self.rpc_demoted_until =
+                    Some(Instant::now() + rpc_demote_backoff(self.consecutive_rpc_failures));
                 self.last_error = Some(err_msg);
                 self.last_failed_fingerprint = Some(plan.desired_topology_fingerprint.clone());
                 self.last_failed_at = Some(Instant::now());
@@ -1790,6 +1811,7 @@ impl InferenceOrchestratorActor {
                 self.last_error = None;
                 self.last_failed_fingerprint = None;
                 self.last_failed_at = None;
+                self.consecutive_rpc_failures = 0;
                 self.consecutive_health_failures = 0;
                 self.state = OrchestratorState::from_active(next_topo);
             }
@@ -1800,7 +1822,9 @@ impl InferenceOrchestratorActor {
                 self.last_failed_fingerprint = Some(plan.desired_topology_fingerprint.clone());
                 self.last_failed_at = Some(Instant::now());
                 if !plan.rpc_endpoints.is_empty() {
-                    self.rpc_demoted_until = Some(Instant::now() + RPC_DEMOTE_COOLDOWN);
+                    self.consecutive_rpc_failures = self.consecutive_rpc_failures.saturating_add(1);
+                    self.rpc_demoted_until =
+                        Some(Instant::now() + rpc_demote_backoff(self.consecutive_rpc_failures));
                     let fallback_ok = self
                         .hooks
                         .verify_engine_props_healthy()
@@ -1824,7 +1848,9 @@ impl InferenceOrchestratorActor {
                 self.last_failed_fingerprint = Some(plan.desired_topology_fingerprint.clone());
                 self.last_failed_at = Some(Instant::now());
                 if !plan.rpc_endpoints.is_empty() {
-                    self.rpc_demoted_until = Some(Instant::now() + RPC_DEMOTE_COOLDOWN);
+                    self.consecutive_rpc_failures = self.consecutive_rpc_failures.saturating_add(1);
+                    self.rpc_demoted_until =
+                        Some(Instant::now() + rpc_demote_backoff(self.consecutive_rpc_failures));
                     let fallback_ok = self
                         .hooks
                         .verify_engine_props_healthy()
@@ -2324,5 +2350,15 @@ mod tests {
             Some(("192.168.1.28".to_string(), 11440))
         );
         assert_eq!(parse_helper_ip_port("invalid"), None);
+    }
+
+    #[test]
+    fn rpc_demote_backoff_escalates_exponentially_to_prevent_restart_loops() {
+        assert_eq!(rpc_demote_backoff(0), Duration::from_secs(120));
+        assert_eq!(rpc_demote_backoff(1), Duration::from_secs(120));
+        assert_eq!(rpc_demote_backoff(2), Duration::from_secs(300));
+        assert_eq!(rpc_demote_backoff(3), Duration::from_secs(600));
+        assert_eq!(rpc_demote_backoff(4), Duration::from_secs(1800));
+        assert_eq!(rpc_demote_backoff(99), Duration::from_secs(1800));
     }
 }

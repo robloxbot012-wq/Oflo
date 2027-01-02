@@ -73,4 +73,19 @@ public sealed class BundledBinariesTests
         Assert.Null(BundledBinariesService.TryRunCliSubcommand(Array.Empty<string>()));
         Assert.Null(BundledBinariesService.TryRunCliSubcommand(new[] { "--minimized" }));
     }
+
+    [Fact]
+    public void PromptUi_HasNoManualClickToSelfHealButtonsOrHints()
+    {
+        string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", ".."));
+        string xaml = File.ReadAllText(Path.Combine(repoRoot, "local-aide", "monitor", "Controls", "UnifiedPromptControl.xaml"));
+        string cs = File.ReadAllText(Path.Combine(repoRoot, "local-aide", "monitor", "Controls", "UnifiedPromptControl.xaml.cs"));
+        string coord = File.ReadAllText(Path.Combine(repoRoot, "local-aide", "monitor", "Services", "JStackWorkflowCoordinator.cs"));
+
+        Assert.DoesNotContain("SelfHealBtn", xaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("DiagnosticSelfHealBtn", xaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("Content=\"Self-Heal\"", xaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("click Self-Heal", cs, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Click Self-Heal", coord, StringComparison.OrdinalIgnoreCase);
+    }
 }

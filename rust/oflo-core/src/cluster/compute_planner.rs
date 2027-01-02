@@ -279,7 +279,9 @@ impl ModelArchitectureSpec {
                 || low.contains("deepseek-v2")
                 || low.contains("deepseek-v3")
                 || low.contains("deepseek-v4")
-                || low.contains("deepseek-r1")
+                || (low.contains("deepseek-r1")
+                    && !low.contains("distill")
+                    && (param_count_b <= 0.0 || param_count_b >= 200.0))
                 || low.contains("gpt-oss")
                 || low.contains("llama4")
                 || low.contains("llama-4"))
@@ -3094,6 +3096,56 @@ pub fn plan_inference_pool(
     )
 }
 
+/// First-principles physics gate ensuring a remote `RpcBackbone` stage strictly improves
+/// throughput without introducing net per-token latency regression across arbitrary link ratios
+/// (EthernetDirect, EthernetSwitch, LanWifi, dual-LAN, and asymmetric 1-big + N-small clusters).
+pub fn rpc_worker_beats_local_latency(
+    primary: &ClusterNodeCapability,
+    worker: &ClusterNodeCapability,
+    remaining_spill_mb: f64,
+    opts: &InferencePoolOptions,
+) -> bool {
+    if opts.force_pipeline_pool {
+        return true;
+    }
+    let w_usable_mb = safe_usable_vram_mb(worker);
+    if w_usable_mb < 2048 || remaining_spill_mb <= 0.0 {
+        return false;
+    }
+    let offloaded_mb = remaining_spill_mb.min(w_usable_mb as f64);
+    let est_rtt_ms = match worker.link_class {
+        WireLinkClass::EthernetDirect => 0.35,
+        WireLinkClass::EthernetSwitch => 0.75,
+        WireLinkClass::LanWifi => {
+            if worker.estimated_bandwidth_mbps >= 600.0 {
+                8.0
+            } else {
+                14.0
+            }
+        }
+    };
+    // Round-trip activation transfer penalty across one serial pipeline boundary (2 * RTT + ~0.2ms framing).
+    let hop_latency_ms = 2.0 * est_rtt_ms + 0.25;
+
+    // Estimate primary local spill penalty per token that moving `offloaded_mb` to worker VRAM saves:
+    // - Dense models stream 100% of spilled bytes every token; MoE streams ~12% active routed bytes.
+    // - Primary RAM overflow (NVMe swap) costs ~5 GB/s; DDR5 RAM spill costs ~50 GB/s.
+    let active_spill_fraction = if opts.is_moe { 0.12 } else { 1.0 };
+    let primary_ram_usable_mb = (primary.ram_total_mb as f64) * 0.70;
+    let spills_to_nvme = primary_ram_usable_mb > 0.0 && remaining_spill_mb > primary_ram_usable_mb;
+    let local_spill_bw_mb_per_ms = if spills_to_nvme { 5.0 } else { 50.0 };
+    let spill_saved_ms = (offloaded_mb * active_spill_fraction) / local_spill_bw_mb_per_ms;
+
+    if worker.link_class.is_wired() && est_rtt_ms <= 4.0 {
+        // Low-RTT wired Ethernet: allow whenever saved spill exceeds the sub-millisecond hop cost.
+        spill_saved_ms > hop_latency_ms
+    } else {
+        // High-RTT Wi-Fi / Unknown link: only allow on serial RpcBackbone when primary would suffer
+        // severe spill (e.g. oversized dense model or NVMe thrash) that clearly outweighs Wi-Fi RTT.
+        w_usable_mb >= 4096 && spill_saved_ms > (hop_latency_ms * 1.25)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn plan_inference_pool_with_options(
     cluster_epoch: u64,
@@ -3240,9 +3292,13 @@ pub fn plan_inference_pool_with_options(
         .map(|sp| sp.slot_plan.resolved_count.max(1) as u32)
         .unwrap_or_else(|| primary_max_slots.max(1));
 
+    // Accept ANY contributing online PC regardless of how small it is (`>= 2 GB` VRAM or
+    // `>= 8 GB` RAM CPU/draft helper) so small client/helper PCs can accelerate a bigger server.
     let eligible_workers: Vec<&ClusterNodeCapability> = remote_workers
         .iter()
-        .filter(|w| w.contribute_hardware && w.online && w.vram_total_mb >= 4096)
+        .filter(|w| {
+            w.contribute_hardware && w.online && (w.vram_total_mb >= 2048 || w.ram_total_mb >= 8192)
+        })
         .collect();
 
     let primary_weight =
@@ -3311,7 +3367,7 @@ pub fn plan_inference_pool_with_options(
             } else if !w.contribute_hardware {
                 "Standby · Contribute OFF".to_string()
             } else {
-                "Standby · VRAM below 4 GB minimum".to_string()
+                "Standby · Below 2 GB VRAM / 8 GB RAM minimum".to_string()
             };
             node_activities.push(build_standby_activity(w, reason));
         }
@@ -3396,8 +3452,19 @@ pub fn plan_inference_pool_with_options(
         for w in sorted {
             let w_usable_mb = safe_usable_vram_mb(w);
             let w_usable = w_usable_mb as f64;
-            let need_more_rpc = opts.force_pipeline_pool || pooled_vram < needed_mb;
-            if w.rpc_server_ready && need_more_rpc && w_usable_mb >= 2048 {
+            let w_ram_usable = (w.ram_total_mb as f64) * 0.65;
+            let remaining_spill_mb = (needed_mb - pooled_vram).max(0.0);
+            let need_more_rpc = opts.force_pipeline_pool || remaining_spill_mb > 0.0;
+            let rpc_latency_ok =
+                rpc_worker_beats_local_latency(primary_node, w, remaining_spill_mb, opts);
+            let can_full_gpu = w_usable >= (model_gguf_mb as f64 + 1024.0);
+            let can_partial_offload = w_usable >= 4096.0
+                && (w_usable + w_ram_usable) >= (model_gguf_mb as f64 + 2048.0);
+            let can_slot_replica = can_full_gpu
+                || can_partial_offload
+                || w_usable >= (model_gguf_mb as f64 * if opts.is_moe { 0.50 } else { 0.65 });
+
+            if w.rpc_server_ready && need_more_rpc && rpc_latency_ok && w_usable_mb >= 2048 {
                 let rpc_port = if w.rpc_server_port > 0 {
                     w.rpc_server_port
                 } else {
@@ -3419,11 +3486,9 @@ pub fn plan_inference_pool_with_options(
                         coordinator_ip: coordinator_ip.to_string(),
                     },
                 });
-            } else if rpc_endpoints.is_empty()
-                && fits_primary_solo
-                && draft_assignment.is_none()
+            } else if draft_assignment.is_none()
                 && !opts.draft_demoted
-                && speculative_draft_beats_solo(model_tag, opts)
+                && (!fits_primary_solo || speculative_draft_beats_solo(model_tag, opts))
                 && w.llama_cpp_ready
                 && find_compatible_draft_model(w, model_tag, opts.draft_model_hint.as_deref())
                     .is_some()
@@ -3485,21 +3550,30 @@ pub fn plan_inference_pool_with_options(
                         total_stages: None,
                     },
                 );
-            } else if w.llama_cpp_ready
-                && w_usable >= (model_gguf_mb as f64 * if opts.is_moe { 0.50 } else { 0.65 })
-            {
-                let can_full_gpu = w_usable >= (model_gguf_mb as f64 + 1024.0);
+            } else if w.llama_cpp_ready && can_slot_replica {
                 let slot_port = if w.local_inference_port > 0 {
                     w.local_inference_port
                 } else {
                     DEFAULT_SLOT_GUARD_PORT
                 };
-                let slots = ((w_usable / 4096.0).floor() as u32).clamp(1, primary_max_slots.max(2));
+                let slots = if can_full_gpu {
+                    ((w_usable / 4096.0).floor() as u32).clamp(1, primary_max_slots.max(4))
+                } else {
+                    1
+                };
                 let link_mult = if w.link_class.is_wired() { 1.0 } else { 0.85 };
-                let weight = if can_full_gpu {
+                let raw_weight = if can_full_gpu {
                     estimate_sku_free_throughput_weight(w, TrainingTier::FullGpu, 1.0) * link_mult
                 } else {
                     (0.12 * link_mult).min(0.14)
+                };
+                // Single-request latency protection: Wi-Fi / partial-offload workers never outrank
+                // an idle local primary on tie-break, so request #1 stays at 0 ms network overhead
+                // while concurrent requests 2..N scale linearly across all 5+ PCs.
+                let weight = if !w.link_class.is_wired() || !can_full_gpu {
+                    raw_weight.min((primary_weight * 0.90).max(0.10))
+                } else {
+                    raw_weight
                 };
                 let gpu_layers = if can_full_gpu { 99 } else { 32 };
                 router_workers.push(RouterBackendEntry {
@@ -3588,7 +3662,7 @@ pub fn plan_inference_pool_with_options(
             let w_ram_usable = (w.ram_total_mb as f64) * 0.65;
             let can_full_gpu = w_usable >= (model_gguf_mb as f64 + 1024.0);
             let can_partial_offload =
-                w_usable >= 6144.0 && (w_usable + w_ram_usable) >= (model_gguf_mb as f64 + 4096.0);
+                w_usable >= 4096.0 && (w_usable + w_ram_usable) >= (model_gguf_mb as f64 + 2048.0);
 
             if draft_assignment.is_none()
                 && !opts.draft_demoted
@@ -3673,12 +3747,18 @@ pub fn plan_inference_pool_with_options(
                         .clamp(8.0, 99.0) as i32
                 };
                 let link_mult = if w.link_class.is_wired() { 1.0 } else { 0.85 };
-                // Strict Full-GPU gating: partial CPU-offload workers are capped strictly below 0.15
-                // so they NEVER beat a 100%-VRAM GPU on single-stream tie-break, only absorbing overflow.
-                let weight = if can_full_gpu {
+                // Strict Full-GPU & Wi-Fi latency gating: Wi-Fi and partial-offload workers never
+                // outrank an idle local primary on single-stream tie-break, only absorbing overflow
+                // or scaling concurrent requests linearly with 0 ms single-request latency overhead.
+                let raw_weight = if can_full_gpu {
                     estimate_sku_free_throughput_weight(w, TrainingTier::FullGpu, 1.0) * link_mult
                 } else {
                     (0.12 * link_mult).min(0.14)
+                };
+                let weight = if !w.link_class.is_wired() || !can_full_gpu {
+                    raw_weight.min((primary_weight * 0.90).max(0.10))
+                } else {
+                    raw_weight
                 };
                 router_workers.push(RouterBackendEntry {
                     node_id: w.node_id.clone(),

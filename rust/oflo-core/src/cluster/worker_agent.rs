@@ -2634,35 +2634,6 @@ impl WorkerAgent {
         }
     }
 
-    fn resolve_active_link_class_for_endpoint(
-        cfg: &WorkerAgentConfig,
-        endpoint_url: &str,
-    ) -> LinkClass {
-        let ifaces = lan_policy::get_local_cluster_interfaces(
-            cfg.transport_mode,
-            cfg.preferred_nic_name.as_deref(),
-        );
-        if let Some(remote_ip) = parse_endpoint_ip(endpoint_url) {
-            if !lan_policy::is_loopback(remote_ip) {
-                if let Some(matched) = lan_policy::select_matching_local_cluster_iface_from(
-                    &ifaces,
-                    Some(remote_ip),
-                    cfg.transport_mode,
-                ) {
-                    return matched.iface.link_class;
-                }
-            }
-        }
-        ifaces
-            .first()
-            .map(|c| c.iface.link_class)
-            .unwrap_or(LinkClass::Unknown)
-    }
-
-    fn resolve_active_link_class(cfg: &WorkerAgentConfig) -> LinkClass {
-        Self::resolve_active_link_class_for_endpoint(cfg, &cfg.coordinator_url)
-    }
-
     pub fn build_capability(&self) -> ClusterNodeCapability {
         let current_endpoint = self.endpoint_pool.current();
         self.build_capability_for_endpoint(&current_endpoint)
@@ -2958,29 +2929,27 @@ impl WorkerAgent {
         }
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), draft_port);
         let backend_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), local_draft_port);
-        let bind_link_class = Self::resolve_active_link_class(cfg);
-        let mut allowed_coords = vec![coord_ip];
-        let coord_url_host = cfg
-            .coordinator_url
-            .trim()
-            .trim_start_matches("http://")
-            .trim_start_matches("https://")
-            .split('/')
-            .next()
-            .unwrap_or("")
-            .rsplit_once(':')
-            .map(|(h, _)| h)
-            .unwrap_or("")
-            .trim_matches(|c| c == '[' || c == ']');
-        if let Ok(cfg_ip) = coord_url_host.parse::<IpAddr>() {
-            if !allowed_coords.contains(&cfg_ip) {
-                allowed_coords.push(cfg_ip);
-            }
-        }
+        let active_ep = self.endpoint_pool.current();
+        let all_eps = self.endpoint_pool.all_endpoints();
+        let local_ifaces = lan_policy::get_local_cluster_interfaces(
+            cfg.transport_mode,
+            cfg.preferred_nic_name.as_deref(),
+        );
+        let (bind_link_class, allowed_coords) = resolve_guard_link_class_and_allowlist(
+            coord_ip,
+            &active_ep,
+            &all_eps,
+            &local_ifaces,
+            cfg.transport_mode,
+        );
+        let effective_primary_coord = allowed_coords
+            .first()
+            .copied()
+            .unwrap_or_else(|| lan_policy::normalize_ip(coord_ip));
         let sg = match start_slot_guard(SlotGuardConfig {
             bind_addr,
             backend_addr,
-            coordinator_ip: coord_ip,
+            coordinator_ip: effective_primary_coord,
             coordinator_ips: allowed_coords,
             auth_token: cfg.auth_token.clone(),
             coordinator_link_class: bind_link_class,

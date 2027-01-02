@@ -6,7 +6,7 @@
              UseLayoutRounding="True">
     <Border x:Name="RootCard" Style="{DynamicResource AppleCardStyle}" Padding="20,16">
         <StackPanel>
-            <!-- Header Row: Title + Endpoint Caption | Live Metrics + Self-Heal + Refresh + Clear -->
+            <!-- Header Row: Title + Endpoint Caption | Live Metrics + Refresh + Clear -->
             <Grid Margin="0,0,0,10">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*"/>
@@ -34,16 +34,6 @@
                                    FontSize="11"
                                    Foreground="{DynamicResource TextSecondary}"/>
                     </Border>
-                    <Button x:Name="SelfHealBtn"
-                            Content="Self-Heal"
-                            Style="{DynamicResource AppleSecondaryButton}"
-                            Padding="10,4"
-                            MinHeight="26"
-                            Margin="0,0,6,0"
-                            Visibility="Collapsed"
-                            ToolTip="Trigger real micro-probe Self-Heal (/oflo/engine/ensure) on target control plane"
-                            motion:FluidBehaviors.PressScaleEnabled="True"
-                            Click="SelfHealBtn_Click"/>
                     <Button x:Name="ProbeBtn"
                             Content="Refresh"
                             Style="{DynamicResource AppleSecondaryButton}"
@@ -71,29 +61,13 @@
                     Padding="12,8"
                     Margin="0,0,0,10"
                     Visibility="Collapsed">
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*"/>
-                        <ColumnDefinition Width="Auto"/>
-                    </Grid.ColumnDefinitions>
-                    <TextBox x:Name="DiagnosticBannerText"
-                             Grid.Column="0"
-                             Style="{DynamicResource SelectableReadOnlyText}"
-                             FontSize="11.5"
-                             FontWeight="Medium"
-                             Foreground="{DynamicResource SignalDanger}"
-                             TextWrapping="Wrap"
-                             VerticalAlignment="Center"/>
-                    <Button x:Name="DiagnosticSelfHealBtn"
-                            Grid.Column="1"
-                            Content="Self-Heal"
-                            Style="{DynamicResource AppleSecondaryButton}"
-                            Padding="10,4"
-                            MinHeight="26"
-                            Margin="10,0,0,0"
-                            VerticalAlignment="Center"
-                            Click="SelfHealBtn_Click"/>
-                </Grid>
+                <TextBox x:Name="DiagnosticBannerText"
+                         Style="{DynamicResource SelectableReadOnlyText}"
+                         FontSize="11.5"
+                         FontWeight="Medium"
+                         Foreground="{DynamicResource SignalDanger}"
+                         TextWrapping="Wrap"
+                         VerticalAlignment="Center"/>
             </Border>
 
             <!-- 1-Click Quick Smoke Presets (Shown when ShowPresets=True, e.g. Settings -> Quick Test) -->

@@ -79,6 +79,9 @@ public partial class UnifiedPromptControl : UserControl
     private readonly Dictionary<string, UnifiedModelEntry> _entriesByTag = new(StringComparer.OrdinalIgnoreCase);
     private bool _suppressPickerSync;
     private OfloPromptDiagnostic? _lastPromptError;
+    private int _autoHealInFlight;
+    private DateTimeOffset _lastAutoHealUtc = DateTimeOffset.MinValue;
+    private static readonly TimeSpan AutoHealCooldown = TimeSpan.FromSeconds(30);
 
     public event Action<OfloPromptDiagnostic?>? PromptErrorChanged;
     public event Action<double>? LiveThroughputObserved;
@@ -281,7 +284,7 @@ public partial class UnifiedPromptControl : UserControl
         {
             TargetEndpointText.Text = $"{_endpoint.RoleLabel} · {_endpoint.BlockDiagnostic.Summary}";
             MetricsBadgeText.Text = _endpoint.IsUnpaired ? "Unpaired" : "Blocked";
-            ShowDiagnostic(_endpoint.BlockDiagnostic, showSelfHeal: false);
+            ShowDiagnostic(_endpoint.BlockDiagnostic);
             return;
         }
 
@@ -397,7 +400,7 @@ public partial class UnifiedPromptControl : UserControl
         }
     }
 
-    private void ShowDiagnostic(OfloPromptDiagnostic diag, bool showSelfHeal)
+    private void ShowDiagnostic(OfloPromptDiagnostic diag)
     {
         _lastPromptError = diag;
         PromptErrorChanged?.Invoke(diag);
@@ -406,10 +409,6 @@ public partial class UnifiedPromptControl : UserControl
             DiagnosticBannerText.Text = diag.FormatSingleLine();
             DiagnosticBanner.Visibility = Visibility.Visible;
         }
-        if (DiagnosticSelfHealBtn != null)
-            DiagnosticSelfHealBtn.Visibility = showSelfHeal ? Visibility.Visible : Visibility.Collapsed;
-        if (SelfHealBtn != null)
-            SelfHealBtn.Visibility = showSelfHeal ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void HideDiagnostic()
@@ -418,8 +417,6 @@ public partial class UnifiedPromptControl : UserControl
         PromptErrorChanged?.Invoke(null);
         if (DiagnosticBanner != null)
             DiagnosticBanner.Visibility = Visibility.Collapsed;
-        if (SelfHealBtn != null)
-            SelfHealBtn.Visibility = Visibility.Collapsed;
     }
 
     private void SetSendControlsEnabled(bool enabled)
@@ -485,7 +482,7 @@ public partial class UnifiedPromptControl : UserControl
             if (probe.TrainingLocked)
             {
                 TargetEndpointText.Text = $"{endpoint.RoleLabel} ({probe.ResolvedBaseUrl}) · Paused (LoRA training active)";
-                if (probe.Diagnostic != null) ShowDiagnostic(probe.Diagnostic, showSelfHeal: false);
+                if (probe.Diagnostic != null) ShowDiagnostic(probe.Diagnostic);
             }
             else if (probe.RpcReconfiguring)
             {
@@ -498,19 +495,21 @@ public partial class UnifiedPromptControl : UserControl
                     ? $"Connected ({endpoint.RoleLabel}) · {probe.ResolvedBaseUrl} · {probe.ActiveModel}{poolSuffix}{countSuffix}"
                     : $"Connected ({endpoint.RoleLabel}) · {probe.ResolvedBaseUrl} · Ready{poolSuffix}{countSuffix}";
                 if (probe.Diagnostic != null)
-                    ShowDiagnostic(probe.Diagnostic, showSelfHeal: false);
+                    ShowDiagnostic(probe.Diagnostic);
                 else
                     HideDiagnostic();
             }
             else if (probe.RouterReachable)
             {
                 TargetEndpointText.Text = $"{endpoint.RoleLabel} ({probe.ResolvedBaseUrl}) · Starting Engine... ({(string.IsNullOrWhiteSpace(probe.ActiveModel) ? "no model" : probe.ActiveModel)})";
-                if (probe.Diagnostic != null) ShowDiagnostic(probe.Diagnostic, showSelfHeal: true);
+                HideDiagnostic();
+                TriggerAutomaticBackgroundHeal(endpoint);
             }
             else
             {
-                TargetEndpointText.Text = $"{endpoint.RoleLabel} ({probe.ResolvedBaseUrl}) · Inference endpoint unreachable";
-                if (probe.Diagnostic != null) ShowDiagnostic(probe.Diagnostic, showSelfHeal: true);
+                TargetEndpointText.Text = $"{endpoint.RoleLabel} ({probe.ResolvedBaseUrl}) · Reconnecting automatically...";
+                if (probe.Diagnostic != null) ShowDiagnostic(probe.Diagnostic);
+                TriggerAutomaticBackgroundHeal(endpoint);
             }
         });
 
@@ -547,39 +546,39 @@ public partial class UnifiedPromptControl : UserControl
     private void ProbeBtn_Click(object sender, RoutedEventArgs e)
         => RefreshView(clearExplicitModelSelection: true);
 
-    private async void SelfHealBtn_Click(object sender, RoutedEventArgs e)
+    /// <summary>
+    /// Silent, cooldown-gated automatic background recovery (no manual Self-Heal button in UI).
+    /// Respects a 30s cooldown and single-flight gate so recovery can never trigger a restart loop.
+    /// </summary>
+    private void TriggerAutomaticBackgroundHeal(ClusterPromptEndpoint endpoint)
     {
-        ResolveTargetFromConfig();
-        if (!_endpoint.CanSendPrompts) return;
+        if (!endpoint.CanSendPrompts) return;
+        if (DateTimeOffset.UtcNow - _lastAutoHealUtc < AutoHealCooldown) return;
+        if (Interlocked.CompareExchange(ref _autoHealInFlight, 1, 0) != 0) return;
+        _lastAutoHealUtc = DateTimeOffset.UtcNow;
 
-        if (SelfHealBtn != null) SelfHealBtn.IsEnabled = false;
-        if (DiagnosticSelfHealBtn != null) DiagnosticSelfHealBtn.IsEnabled = false;
-        MetricsBadgeText.Text = "Self-healing...";
         var cfg = (_configStore ?? App.Instance?.OfloConfigStore)?.Load();
-        string ensureBase = LocalInferenceClient.ResolveControlPlaneEnsureBaseUrl(_endpoint, cfg);
-        TargetEndpointText.Text = $"Running micro-probe Self-Heal on {ensureBase}/oflo/engine/ensure...";
-
-        try
+        _ = Task.Run(async () =>
         {
-            var (ok, msg) = await LocalInferenceClient.TrySelfHealEndpointAsync(_endpoint, ResolveHttp(), CancellationToken.None, cfg);
-            MetricsBadgeText.Text = ok ? "Self-healed" : "Heal failed";
-            if (!ok)
+            try
             {
-                ShowDiagnostic(
-                    new OfloPromptDiagnostic(
-                        "OFLO_ERR_ENGINE_UNAVAILABLE",
-                        $"Self-heal failed: {msg}",
-                        "Verify control plane (:11438) is running and active GGUF model shards are complete.",
-                        Retryable: true),
-                    showSelfHeal: true);
+                var (ok, _) = await LocalInferenceClient
+                    .TrySelfHealEndpointAsync(endpoint, ResolveHttp(), CancellationToken.None, cfg)
+                    .ConfigureAwait(false);
+                if (ok)
+                {
+                    await Dispatcher.InvokeAsync(async () =>
+                    {
+                        if (IsInitialized) await ProbeEndpointAsync();
+                    });
+                }
             }
-            await ProbeEndpointAsync();
-        }
-        finally
-        {
-            if (SelfHealBtn != null) SelfHealBtn.IsEnabled = true;
-            if (DiagnosticSelfHealBtn != null) DiagnosticSelfHealBtn.IsEnabled = true;
-        }
+            catch { }
+            finally
+            {
+                Interlocked.Exchange(ref _autoHealInFlight, 0);
+            }
+        });
     }
 
     private void ClearBtn_Click(object sender, RoutedEventArgs e)
@@ -633,8 +632,7 @@ public partial class UnifiedPromptControl : UserControl
                     "OFLO_CLI_ERR_INCOMPLETE_SHARDS",
                     $"Model '{model}' cannot run: {pickedEntry.ShardState.FormatBadge()}.",
                     pickedEntry.ShardState.FormatTooltip(),
-                    Retryable: false),
-                showSelfHeal: false);
+                    Retryable: false));
             return;
         }
 
@@ -681,11 +679,12 @@ public partial class UnifiedPromptControl : UserControl
             {
                 if (_history.Count > 0 && ReferenceEquals(_history[^1], userTurn))
                     _history.RemoveAt(_history.Count - 1);
-                var diag = new OfloPromptDiagnostic("OFLO_ERR_ENGINE_UNAVAILABLE", $"Model switch failed: {swMsg}", "Check Settings → Models or click Self-Heal.", Retryable: true);
+                var diag = new OfloPromptDiagnostic("OFLO_ERR_ENGINE_UNAVAILABLE", $"Model switch failed: {swMsg}", "Recovering automatically; verify model selection in Settings → Models if this persists.", Retryable: true);
                 TranscriptBox.AppendText($"\n{diag.FormatTranscriptBlock()}");
                 TranscriptBox.ScrollToEnd();
                 MetricsBadgeText.Text = diag.ErrorCode;
-                ShowDiagnostic(diag, showSelfHeal: true);
+                ShowDiagnostic(diag);
+                TriggerAutomaticBackgroundHeal(_endpoint);
                 FinishRequest(cts);
                 return;
             }
@@ -827,7 +826,8 @@ public partial class UnifiedPromptControl : UserControl
                     TranscriptBox.AppendText($"\n{result.Error.FormatTranscriptBlock()}");
                     TranscriptBox.ScrollToEnd();
                     MetricsBadgeText.Text = result.Error.ErrorCode;
-                    ShowDiagnostic(result.Error, showSelfHeal: result.Error.Retryable);
+                    ShowDiagnostic(result.Error);
+                    if (result.Error.Retryable) TriggerAutomaticBackgroundHeal(endpoint);
                     return;
                 }
 
@@ -859,7 +859,8 @@ public partial class UnifiedPromptControl : UserControl
                 TranscriptBox.AppendText($"\n{diag.FormatTranscriptBlock()}");
                 TranscriptBox.ScrollToEnd();
                 MetricsBadgeText.Text = diag.ErrorCode;
-                ShowDiagnostic(diag, showSelfHeal: diag.Retryable);
+                ShowDiagnostic(diag);
+                if (diag.Retryable) TriggerAutomaticBackgroundHeal(endpoint);
             });
         }
         finally

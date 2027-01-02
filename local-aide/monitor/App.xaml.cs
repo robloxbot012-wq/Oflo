@@ -501,7 +501,14 @@ public partial class App : System.Windows.Application
     private void StartLocalProcessSelfHealSupervisor()
     {
         if (_selfHealSupervisor != null || _ofloStore == null) return;
-        _selfHealSupervisor = new ProcessSelfHealSupervisor();
+        // Hysteresis-guarded silent background self-healer: 3 consecutive unhealthy probes
+        // (60s window) and exponential backoff (15s -> 30s -> 60s -> 120s) so it NEVER interrupts
+        // an active cluster model load or creates a start/restart loop.
+        _selfHealSupervisor = new ProcessSelfHealSupervisor(
+            unhealthyProbesBeforeHeal: 3,
+            baseBackoff: TimeSpan.FromSeconds(15),
+            maxBackoff: TimeSpan.FromSeconds(120),
+            pollInterval: TimeSpan.FromSeconds(20));
         _selfHealSupervisor.RegisterTarget(new SelfHealTargetDefinition(
             name: "oflo-control-plane+engine",
             shouldSupervise: () =>

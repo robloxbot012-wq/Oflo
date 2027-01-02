@@ -1763,3 +1763,203 @@ fn roofline_guard_blocks_auto_speculative_on_hybrid_and_sparse_moe_but_allows_de
     };
     assert!(speculative_draft_beats_solo("qwen4-35b-a3b:iq4xs", &manual_opts));
 }
+
+#[test]
+fn five_pc_mixed_link_matrix_achieves_positive_scaling_with_zero_wifi_latency_regression() {
+    use crate::cluster::models::DraftModelDescriptor;
+
+    let big_server = ClusterNodeCapability {
+        node_id: "server-main".into(),
+        host_name: "SERVERPC".into(),
+        role: "server".into(),
+        contribute_hardware: true,
+        online: true,
+        gpu_name: "RTX-5090-32GB".into(),
+        vram_total_mb: 32_768,
+        vram_free_mb: 31_000,
+        ram_total_mb: 131_072,
+        gpu_bw_gbps: Some(1_792.0),
+        link_class: WireLinkClass::EthernetDirect,
+        preferred_ip: "192.168.0.101".into(),
+        llama_cpp_ready: true,
+        rpc_server_ready: true,
+        ..Default::default()
+    };
+
+    let make_worker = |id: &str,
+                       ip: &str,
+                       vram_mb: u64,
+                       ram_mb: u64,
+                       bw_gbps: f64,
+                       link: WireLinkClass,
+                       rtt_ms: Option<f64>,
+                       has_draft: bool| {
+        ClusterNodeCapability {
+            node_id: id.into(),
+            host_name: id.to_uppercase(),
+            role: "host".into(),
+            contribute_hardware: true,
+            online: true,
+            gpu_name: format!("GPU-{}GB", vram_mb / 1024),
+            vram_total_mb: vram_mb,
+            vram_free_mb: vram_mb.saturating_sub(512),
+            ram_total_mb: ram_mb,
+            gpu_bw_gbps: Some(bw_gbps),
+            link_class: link,
+            estimated_bandwidth_mbps: match link {
+                WireLinkClass::EthernetDirect => 2500.0,
+                WireLinkClass::EthernetSwitch => 1000.0,
+                WireLinkClass::LanWifi => if rtt_ms.unwrap_or(14.0) < 10.0 { 700.0 } else { 300.0 },
+            },
+            preferred_ip: ip.into(),
+            llama_cpp_ready: true,
+            rpc_server_ready: true,
+            available_draft_models: if has_draft {
+                vec![DraftModelDescriptor {
+                    tag: "deepseek-draft-1.5b:q4_k_m".into(),
+                    family: "deepseek".into(),
+                    path: "C:\\models\\deepseek-draft-1.5b.gguf".into(),
+                    size_mb: 1100,
+                    digest: "sha256:ds-draft".into(),
+                }]
+            } else {
+                Vec::new()
+            },
+            ..Default::default()
+        }
+    };
+
+    // Scenario A: 5 PCs — 1 Big Server + 1 Direct Ethernet + 2 LAN Switches (2 subnets) + 1 small Wi-Fi Laptop
+    // Running oversized DeepSeek-V4.1 MoE (56 GB): wired peers relieve VRAM via RpcBackbone, while
+    // the Wi-Fi laptop NEVER gets placed on serial RpcBackbone (zero Wi-Fi RTT penalty) and instead
+    // accelerates asynchronously as DraftHelper!
+    let mixed_5 = vec![
+        make_worker("pc2-eth-direct", "169.254.10.2", 16_384, 65_536, 960.0, WireLinkClass::EthernetDirect, Some(0.35), false),
+        make_worker("pc3-lan-a", "192.168.0.50", 16_384, 65_536, 760.0, WireLinkClass::EthernetSwitch, Some(0.8), false),
+        make_worker("pc4-lan-b", "10.0.0.22", 12_288, 32_768, 504.0, WireLinkClass::EthernetSwitch, Some(0.9), false),
+        make_worker("pc5-wifi-tiny", "192.168.0.88", 3_072, 16_384, 180.0, WireLinkClass::LanWifi, Some(15.0), true),
+    ];
+    let plan_mixed = plan_inference_pool_with_options(
+        10,
+        "192.168.0.101",
+        "tok",
+        &big_server,
+        &mixed_5,
+        "deepseek-v4.1-flash:iq1_s",
+        "sha256:dsv41",
+        56_000,
+        4_096,
+        4,
+        32_768,
+        &InferencePoolOptions {
+            model_layers: Some(40),
+            is_moe: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(plan_mixed.pool_mode, InferencePoolMode::Hybrid);
+    assert!(
+        !plan_mixed.rpc_endpoints.iter().any(|ep| ep.starts_with("192.168.0.88:")),
+        "Wi-Fi laptop MUST NOT be added to serial MoE RpcBackbone (would add 30ms/tok latency): {:?}",
+        plan_mixed.rpc_endpoints
+    );
+    assert!(
+        plan_mixed.rpc_endpoints.len() >= 2,
+        "Wired Ethernet peers should pool VRAM to eliminate spill: {:?}",
+        plan_mixed.rpc_endpoints
+    );
+    let wifi_assign = plan_mixed
+        .assignments
+        .iter()
+        .find(|a| a.node_id == "pc5-wifi-tiny")
+        .expect("3GB Wi-Fi laptop must be eligible and assigned");
+    assert_eq!(
+        wifi_assign.role,
+        InferenceRole::DraftHelper,
+        "3GB Wi-Fi laptop with draft model should accelerate as zero-latency DraftHelper"
+    );
+
+    // Scenario B: 5 PCs — ALL Wi-Fi (1 Big Server + 4 Mixed Wi-Fi clients, including tiny 3GB laptop)
+    // Solo-fit 14 GB dense model: ALL 4 Wi-Fi helpers contribute positively (1 DraftHelper + 3 SlotWorkers)
+    // with ZERO serial RpcBackbone hops and every Wi-Fi SlotWorker weight capped below primary so
+    // single-request latency stays identical to solo (0.0 ms network overhead)!
+    let all_wifi = vec![
+        make_worker("wifi-2-16g", "192.168.0.61", 16_384, 65_536, 960.0, WireLinkClass::LanWifi, Some(12.0), false),
+        make_worker("wifi-3-16g", "192.168.0.62", 16_384, 65_536, 672.0, WireLinkClass::LanWifi, Some(14.0), false),
+        make_worker("wifi-4-8g", "192.168.0.63", 8_192, 32_768, 360.0, WireLinkClass::LanWifi, Some(16.0), false),
+        make_worker("wifi-5-3g", "192.168.0.64", 3_072, 16_384, 180.0, WireLinkClass::LanWifi, Some(18.0), true),
+    ];
+    let plan_wifi = plan_inference_pool_with_options(
+        11,
+        "192.168.0.101",
+        "tok",
+        &big_server,
+        &all_wifi,
+        "deepseek-r1-14b:q4_k_m",
+        "sha256:ds14b",
+        10_000,
+        2_048,
+        4,
+        16_384,
+        &InferencePoolOptions {
+            model_layers: Some(40),
+            is_moe: false,
+            ..Default::default()
+        },
+    );
+    assert!(plan_wifi.rpc_endpoints.is_empty(), "All-Wi-Fi solo-fit must use 0 serial RPC hops");
+    assert_eq!(plan_wifi.pool_mode, InferencePoolMode::Hybrid);
+    assert_eq!(
+        plan_wifi.draft_assignment.as_ref().map(|d| d.node_id.as_str()),
+        Some("wifi-5-3g")
+    );
+    assert_eq!(
+        plan_wifi.router_payload.workers.len(),
+        3,
+        "Remaining 3 Wi-Fi PCs must all scale parallel slots"
+    );
+    for rw in &plan_wifi.router_payload.workers {
+        assert!(
+            rw.weight < plan_wifi.router_payload.primary.weight,
+            "Wi-Fi worker {} weight ({}) must stay strictly below primary ({}) for 0ms single-chat latency",
+            rw.node_id,
+            rw.weight,
+            plan_wifi.router_payload.primary.weight
+        );
+    }
+
+    // Scenario C: 5 PCs — ALL Ethernet (2 LANs + direct cables, 1 Big Server + 4 Ethernet PCs)
+    // Oversized 68 GB dense model: pools wired VRAM until model fits, then remaining wired PC becomes SlotWorker!
+    let all_eth = vec![
+        make_worker("eth-2", "169.254.10.2", 24_576, 65_536, 1_008.0, WireLinkClass::EthernetDirect, Some(0.3), false),
+        make_worker("eth-3", "192.168.0.51", 24_576, 65_536, 960.0, WireLinkClass::EthernetSwitch, Some(0.7), false),
+        make_worker("eth-4", "10.0.0.52", 16_384, 65_536, 760.0, WireLinkClass::EthernetSwitch, Some(0.8), true),
+        make_worker("eth-5", "10.0.0.53", 8_192, 32_768, 448.0, WireLinkClass::EthernetSwitch, Some(0.9), false),
+    ];
+    let plan_eth = plan_inference_pool_with_options(
+        12,
+        "192.168.0.101",
+        "tok",
+        &big_server,
+        &all_eth,
+        "llama-70b:q4_k_m",
+        "sha256:l70b",
+        42_000,
+        4_096,
+        4,
+        16_384,
+        &InferencePoolOptions {
+            model_layers: Some(80),
+            is_moe: false,
+            ..Default::default()
+        },
+    );
+    // 32GB primary + 24GB eth-2 = 56GB > 46.5GB needed -> ONLY eth-2 needed for RpcBackbone (no pointless extra hops!)
+    assert_eq!(plan_eth.rpc_endpoints.len(), 1);
+    assert!(plan_eth.rpc_endpoints[0].starts_with("169.254.10.2:"));
+    // Remaining Ethernet PCs contribute via SlotWorker without adding serial pipeline hops!
+    assert!(
+        !plan_eth.router_payload.workers.is_empty(),
+        "Surplus Ethernet PCs beyond pooled VRAM need should scale parallel slots"
+    );
+}

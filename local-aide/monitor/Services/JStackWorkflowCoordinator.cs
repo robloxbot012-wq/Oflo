@@ -1113,7 +1113,7 @@ public sealed class JStackWorkflowCoordinator : IDisposable
         if (!serverOnline && !isClientUnpaired)
         {
             if (ownsLocalInference)
-                return new SupervisorAlertTrigger("ENGINE STOPPED", "Local inference engine stopped · Click Self-Heal or apply a model in Settings → Models", "warning", 3);
+                return new SupervisorAlertTrigger("STARTING ENGINE", "Local inference engine recovering automatically...", "warning", 2);
             string target = string.IsNullOrWhiteSpace(remoteHostLabel) ? "Main Server" : remoteHostLabel.Trim();
             return new SupervisorAlertTrigger("SERVER UNREACHABLE", $"Paired host ({target}) unreachable · Verify Oflo is running on {target}", "danger", 3);
         }

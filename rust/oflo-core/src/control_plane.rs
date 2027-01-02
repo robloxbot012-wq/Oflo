@@ -925,6 +925,83 @@ pub async fn ensure_engine_with_self_heal(
         None
     };
 
+    // 2b. Never kill/respawn an engine that is actively being reconfigured by the Cluster
+    // InferenceOrchestratorActor or is already alive & loading weights (HTTP 503).
+    if !req.force_restart && !req.force_cpu {
+        let orch_busy = st
+            .inference_orchestrator
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|h| {
+                let ph = h.snapshot().orchestrator_phase;
+                ph.eq_ignore_ascii_case("reconfiguring") || ph.eq_ignore_ascii_case("draining")
+            });
+        if orch_busy {
+            let msg = "Cluster inference topology is already starting/reconfiguring; waiting cleanly without interrupting.";
+            st.process_supervisor
+                .set_readiness(InferenceReadiness::Loading, msg);
+            emit_readiness_event(st, InferenceReadiness::Loading, msg);
+            return (
+                StatusCode::OK,
+                EngineEnsureResponse {
+                    ok: true,
+                    recovered: false,
+                    micro_probe_ok: false,
+                    micro_probe_status: 503,
+                    daemon_epoch: cur_epoch,
+                    readiness: InferenceReadiness::Loading,
+                    forced_cpu_track: st.process_supervisor.forced_cpu_track(),
+                    consecutive_gpu_faults: st.process_supervisor.consecutive_gpu_faults(),
+                    code: Some("RECONFIGURING_IN_PROGRESS".into()),
+                    message: msg.into(),
+                    shard_state: shard_state_opt,
+                    fenced_peers: Vec::new(),
+                },
+            );
+        }
+
+        let (effective_engine_port, _) = resolve_effective_engine_and_router_ports(&engine_dir);
+        if initial_failure.as_ref().is_some_and(|(code, _)| *code == 503) {
+            let eng_health_url = format!("http://127.0.0.1:{effective_engine_port}/health");
+            let engine_still_loading = reqwest::Client::builder()
+                .timeout(Duration::from_secs(2))
+                .build()
+                .ok()
+                .map(|c| async move {
+                    match c.get(&eng_health_url).send().await {
+                        Ok(r) => r.status() == StatusCode::SERVICE_UNAVAILABLE || r.status().is_success(),
+                        Err(_) => false,
+                    }
+                });
+            if let Some(fut) = engine_still_loading {
+                if fut.await {
+                    let msg = "Inference engine is alive and still loading model weights; avoiding redundant restart.";
+                    st.process_supervisor
+                        .set_readiness(InferenceReadiness::Loading, msg);
+                    emit_readiness_event(st, InferenceReadiness::Loading, msg);
+                    return (
+                        StatusCode::OK,
+                        EngineEnsureResponse {
+                            ok: true,
+                            recovered: false,
+                            micro_probe_ok: false,
+                            micro_probe_status: 503,
+                            daemon_epoch: cur_epoch,
+                            readiness: InferenceReadiness::Loading,
+                            forced_cpu_track: st.process_supervisor.forced_cpu_track(),
+                            consecutive_gpu_faults: st.process_supervisor.consecutive_gpu_faults(),
+                            code: Some("ENGINE_LOADING".into()),
+                            message: msg.into(),
+                            shard_state: shard_state_opt,
+                            fenced_peers: Vec::new(),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
     // 3. Recovery path: micro-probe failed (HTTP 500, transport error, timeout) or forceRestart=true
     st.process_supervisor
         .set_readiness(InferenceReadiness::Loading, "Self-Heal restarting inference stack...");
@@ -943,7 +1020,7 @@ pub async fn ensure_engine_with_self_heal(
             fenced_peers.push(node_id);
         }
         // Also fence any non-local active worker that is in Error/Offline phase so it cannot poison respawn.
-        for rec in st.lease_registry.all_leases() {
+        for rec in st.lease_registry.active_leases(now) {
             if rec.node_id != st.node_id
                 && matches!(
                     rec.capability.worker_phase,
@@ -966,10 +1043,16 @@ pub async fn ensure_engine_with_self_heal(
         }
     }
 
-    // 3b. Escalate to `--force-track cpu` after 2 consecutive GPU faults (or explicit forceCpu)
+    // 3b. Escalate to `--force-track cpu` ONLY after 2 consecutive verified local GPU faults
+    // (never escalate to CPU merely because a cluster RPC peer was fenced or engine returned 503).
+    let is_transient_503 = initial_failure.as_ref().is_some_and(|(code, _)| *code == 503);
+    let skipped_fault_bump_for_fence = !fenced_peers.is_empty() && !is_transient_503;
     let prev_faults = if req.force_cpu {
         GPU_FAULT_CPU_ESCALATION_THRESHOLD
-    } else if !st.process_supervisor.forced_cpu_track() {
+    } else if !st.process_supervisor.forced_cpu_track()
+        && !is_transient_503
+        && fenced_peers.is_empty()
+    {
         st.process_supervisor
             .consecutive_gpu_faults
             .fetch_add(1, Ordering::SeqCst)
@@ -1103,6 +1186,17 @@ pub async fn ensure_engine_with_self_heal(
             )
         }
         Err((code, err)) => {
+            if skipped_fault_bump_for_fence
+                && !use_cpu_track
+                && code == 500
+                && !st.process_supervisor.forced_cpu_track()
+            {
+                // Even after fencing the dead RPC peer, the local engine still returned HTTP 500:
+                // record this as 1 verified local GPU fault so a subsequent local 500 can escalate.
+                st.process_supervisor
+                    .consecutive_gpu_faults
+                    .fetch_add(1, Ordering::SeqCst);
+            }
             let msg = format!(
                 "Self-Heal restarted stack (epoch {next_epoch}), but post-recovery micro-probe failed: {err}"
             );
@@ -1200,20 +1294,8 @@ async fn respawn_inference_stack_via_job_object(
     let engine_pid = engine_guard.pid();
     st.process_supervisor.attach_engine_child(engine_guard);
 
-    let engine_health_url = format!("http://127.0.0.1:{}/health", plan.engine_port);
-    let healthy = engine::wait_for_health_or_exit(
-        &engine_health_url,
-        Some(engine_pid),
-        Duration::from_secs(90),
-    )
-    .await?;
-    if !healthy {
-        st.process_supervisor.stop_inference_children();
-        return Err(format!(
-            "oflo-engine (PID {engine_pid}) failed /health at {engine_health_url} within 90s"
-        ));
-    }
-
+    // Spawn `jstack-router` IMMEDIATELY in hold-queue mode BEFORE waiting for `oflo-engine /health`
+    // so remote cluster clients never see "Remote inference router offline" (ECONNREFUSED) during load!
     let router_guard = spawn_jstack_router_with_job(
         &state_dir,
         &router_exe,
@@ -1238,6 +1320,45 @@ async fn respawn_inference_stack_via_job_object(
         st.process_supervisor.stop_inference_children();
         return Err(format!(
             "jstack-router (PID {router_pid}) failed /v1/health at {router_health_url} within 15s"
+        ));
+    }
+
+    let router_reconf_url = format!(
+        "http://127.0.0.1:{}/internal/cluster/reconfiguring",
+        plan.router_port
+    );
+    if let Ok(cli) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+    {
+        let _ = cli
+            .post(&router_reconf_url)
+            .json(&json!({ "rpcReconfiguring": true, "holdTimeoutMs": 95_000_u64 }))
+            .send()
+            .await;
+    }
+
+    let engine_health_url = format!("http://127.0.0.1:{}/health", plan.engine_port);
+    let healthy = engine::wait_for_health_or_exit(
+        &engine_health_url,
+        Some(engine_pid),
+        Duration::from_secs(90),
+    )
+    .await?;
+    if let Ok(cli) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+    {
+        let _ = cli
+            .post(&router_reconf_url)
+            .json(&json!({ "rpcReconfiguring": false, "holdTimeoutMs": 95_000_u64 }))
+            .send()
+            .await;
+    }
+    if !healthy {
+        st.process_supervisor.stop_inference_children();
+        return Err(format!(
+            "oflo-engine (PID {engine_pid}) failed /health at {engine_health_url} within 90s"
         ));
     }
 
